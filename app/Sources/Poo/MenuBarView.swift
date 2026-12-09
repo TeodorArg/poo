@@ -36,26 +36,26 @@ struct MenuBarView: View {
             } else {
                 Divider()
                 VStack(spacing: 10) {
-                    Label(store.error == nil ? "No scan yet" : "The scan didn't finish",
-                          systemImage: store.error == nil ? "internaldrive" : "exclamationmark.triangle")
-                        .font(.headline)
+                    Label(store.scanError == nil ? "No scan yet" : "The scan didn't finish",
+                          systemImage: store.scanError == nil ? "internaldrive" : "exclamationmark.triangle")
+                        .textStyle(.headline)
                         .foregroundStyle(.secondary)
                     Button("Scan Now") { Task { await store.scan() } }
                         .buttonStyle(.borderedProminent)
                 }
                 .frame(maxWidth: .infinity, minHeight: 110)
             }
-            if let e = store.error {
+            if let e = store.shownError {
                 Divider()
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
                     Text(e).lineLimit(2).truncationMode(.middle)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Button { store.error = nil } label: { Image(systemName: "xmark") }
+                    Button { store.dismissErrors() } label: { Image(systemName: "xmark") }
                         .buttonStyle(.borderless)
                         .accessibilityLabel("Dismiss")
                 }
-                .font(.caption)
+                .textStyle(.caption)
                 .foregroundStyle(.secondary)
                 .help(e)
                 .padding(.horizontal, 14)
@@ -66,17 +66,14 @@ struct MenuBarView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
         }
-        .frame(width: 320)
+        .scaledFrame(width: 320)
         .overlay {
             if let s = store.menuSession, s.phase == .finished, !s.dryRun,
                (s.result?.freed_bytes ?? 0) > 0 {
                 ConfettiView().id(s.id)
             }
         }
-        .onAppear {
-            store.live?.panelOpened()
-            updater.isIdle = { [store] in !store.busy && !store.scanning && store.menuSession == nil }
-        }
+        .onAppear { store.live?.panelOpened() }
         .task {
             await store.loadLight()
             // `--preview-menu-cleaning`: show the panel's progress with a simulated clean (nothing
@@ -98,22 +95,22 @@ struct MenuBarView: View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
             if let r = store.report {
                 Text(Fmt.bytes(r.disk.free))
-                    .font(.title2.weight(.semibold))
+                    .textStyle(.title2, weight: .semibold)
                     .monospacedDigit()
                     .contentTransition(.numericText())
                     .foregroundStyle(store.menubarWarns ? Color.orange : Color.primary)
                     .animation(.default, value: r.disk.free)
                 Text("free of \(Fmt.bytes(r.disk.total))")
-                    .font(.callout)
+                    .textStyle(.callout)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             } else {
-                Text("Poo").font(.title2.weight(.semibold))
+                Text("Poo").textStyle(.title2, weight: .semibold)
             }
             Spacer(minLength: 8)
             switch store.spaceLevel {
-            case .critical: Text("Very low").font(.caption.weight(.medium)).foregroundStyle(.red)
-            case .low: Text("Low").font(.caption.weight(.medium)).foregroundStyle(.orange)
+            case .critical: Text("Very low").textStyle(.caption, weight: .medium).foregroundStyle(.red)
+            case .low: Text("Low").textStyle(.caption, weight: .medium).foregroundStyle(.orange)
             case .ok: EmptyView()
             }
         }
@@ -182,7 +179,7 @@ struct MenuBarView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.borderless)
-                .font(.caption)
+                .textStyle(.caption)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 14)
                 .padding(.bottom, 10)
@@ -195,7 +192,7 @@ struct MenuBarView: View {
             if store.freedThisWeek > 0 {
                 Divider()
                 Label("\(Fmt.bytes(store.freedThisWeek)) freed this week", systemImage: "leaf")
-                    .font(.caption)
+                    .textStyle(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
@@ -204,7 +201,7 @@ struct MenuBarView: View {
             if let next = store.schedules.filter({ $0.schedule.enabled }).compactMap({ e in e.next_run.map { (e, $0) } }).min(by: { $0.1 < $1.1 }) {
                 Divider()
                 Label("Auto-clean \(Fmt.ago(Date(timeIntervalSince1970: TimeInterval(next.1))))", systemImage: "clock.arrow.2.circlepath")
-                    .font(.caption)
+                    .textStyle(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
@@ -242,6 +239,16 @@ struct MenuBarView: View {
             Spacer()
             refreshButton
             Menu {
+                Section("Poo \(AboutPanel.version)") {
+                    Button("About Poo") { AboutPanel.show() }
+                    if let v = updater.available {
+                        Button("Update to \(v)…") { Task { await updater.install() } }
+                    } else {
+                        Button(updater.enabled ? "Check for Updates…" : "Updates Off in This Build") { updater.checkForUpdates() }
+                            .disabled(!updater.enabled || !updater.canCheck)
+                    }
+                }
+                Divider()
                 Button("Settings…") {
                     NSApp.activate(ignoringOtherApps: true)
                     openSettings()
@@ -250,10 +257,13 @@ struct MenuBarView: View {
                 Button("Rescan Everything") { Task { await store.scan(full: true) } }
                     .disabled(store.scanning)
                 Divider()
-                Button("Elsewhere on This Mac") { open(.elsewhere) }
                 Button("Backups") { open(.backups) }
+                Button("Elsewhere on This Mac") { open(.elsewhere) }
                 Divider()
                 Button("Report a Problem…") { ProblemReport.start() }
+                    .disabled(ProblemReport.state.open)
+                Button("Poo on GitHub") { NSWorkspace.shared.open(AboutPanel.github) }
+                Divider()
                 Button("Quit Poo") { NSApp.terminate(nil) }
                     .keyboardShortcut("q")
             } label: {
@@ -265,14 +275,14 @@ struct MenuBarView: View {
             .accessibilityLabel("More")
         }
         .buttonStyle(.borderless)
-        .font(.callout)
+        .textStyle(.callout)
     }
 
     /// Refresh lives quietly at the bottom; how fresh the numbers are is in its tooltip.
     private var refreshButton: some View {
         ZStack {
             if store.refreshing || store.scanning {
-                ProgressView().controlSize(.small)
+                ProgressView().scaledControlSize(.small)
             } else {
                 Button {
                     // ⌥-click walks everything instead of only what changed.
@@ -358,7 +368,7 @@ struct MenuBucketRow: View {
                         Text(bucket.name)
                             .fixedSize(horizontal: false, vertical: true)
                         Text(unused > 0 && onClean == nil ? "\(Fmt.bytes(bucket.bytes)) · \(Fmt.bytes(unused)) not in use" : Fmt.bytes(bucket.bytes))
-                            .font(.caption)
+                            .textStyle(.caption)
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
@@ -370,9 +380,9 @@ struct MenuBucketRow: View {
             .buttonStyle(.plain)
             if let onClean {
                 Button("Clean \(Fmt.bytes(unused))", action: onClean)
-                    .controlSize(.small)
+                    .scaledControlSize(.small)
                     .fixedSize()
-                    .help("Review and clean what's not in use in \(bucket.name)")
+                    .help("Clean what's not in use in \(bucket.name) now")
             }
         }
         .padding(.horizontal, 9)
@@ -400,37 +410,38 @@ struct MenuCleaningView: View {
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(session.cancelling ? "Stopping…" : session.preparing ? "Preparing…" : "Cleaning \(min(session.done + 1, max(session.total, 1))) of \(session.total)")
-                            .font(.callout.weight(.medium)).monospacedDigit()
+                            .textStyle(.callout, weight: .medium).monospacedDigit()
                         if session.streaming && !session.preparing {
-                            ProgressView(value: session.fraction).controlSize(.small)
+                            ProgressView(value: session.fraction).scaledControlSize(.small)
                         } else {
-                            ProgressView().progressViewStyle(.linear).controlSize(.small)
+                            ProgressView().progressViewStyle(.linear).scaledControlSize(.small)
                         }
                         Text(session.preparing
                              ? (session.current.flatMap { $0.isEmpty ? nil : "\($0)…" } ?? "Checking what changed…")
                              : "Freed \(Fmt.bytes(session.freedBytes))\(session.current.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? "")")
-                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                            .textStyle(.caption).foregroundStyle(.secondary).monospacedDigit()
                             .lineLimit(1).truncationMode(.middle)
                     }
                     Button { session.cancel() } label: { Image(systemName: "stop.circle") }
                         .buttonStyle(.borderless)
                         .help("Stop after this item")
+                        .accessibilityLabel("Stop cleaning")
                         .disabled(session.cancelling)
                 }
             case .finished:
                 let r = session.result
                 let backups = (r?.results ?? []).contains { !($0.notes ?? []).isEmpty }
                 HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.title2)
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).textStyle(.title2)
                         .symbolEffect(.bounce, options: .nonRepeating, value: celebrate)
                     VStack(alignment: .leading, spacing: 1) {
                         Text("\(session.dryRun ? "Would free" : "Freed") \(Fmt.bytes(r?.freed_bytes ?? 0))")
-                            .font(.title3.weight(.semibold)).monospacedDigit()
+                            .textStyle(.title3, weight: .semibold).monospacedDigit()
                         Text([r.map { "\($0.cleaned) cleaned" }, (r?.skipped ?? 0) > 0 ? "\(r!.skipped) skipped" : nil].compactMap { $0 }.joined(separator: " · "))
-                            .font(.caption).foregroundStyle(.secondary)
+                            .textStyle(.caption).foregroundStyle(.secondary)
                         if session.erasingBytes > 0 {
                             Text("\(Fmt.bytes(session.erasingBytes)) still erasing")
-                                .font(.caption).foregroundStyle(.tertiary).monospacedDigit()
+                                .textStyle(.caption).foregroundStyle(.tertiary).monospacedDigit()
                                 .contentTransition(.numericText())
                                 .help("Erasing in the background. Free space catches up on its own.")
                                 .transition(.opacity)
@@ -438,7 +449,7 @@ struct MenuCleaningView: View {
                     }
                     .animation(.smooth, value: session.erasingBytes)
                     Spacer()
-                    if backups { Button("Backups", action: onShowBackups).controlSize(.small) }
+                    if backups { Button("Backups", action: onShowBackups).scaledControlSize(.small) }
                 }
                 .onAppear { celebrate = true }
                 .task {
@@ -452,9 +463,9 @@ struct MenuCleaningView: View {
                 }
             case .failed(let m):
                 HStack {
-                    Label(m, systemImage: "exclamationmark.triangle").font(.caption).lineLimit(3)
+                    Label(m, systemImage: "exclamationmark.triangle").textStyle(.caption).lineLimit(3)
                     Spacer()
-                    Button("OK") { store.menuSession = nil }.controlSize(.small)
+                    Button("OK") { store.menuSession = nil }.scaledControlSize(.small)
                 }
             }
         }
@@ -507,7 +518,7 @@ struct HealthLine: View {
             Spacer(minLength: 0)
         }
         .labelStyle(HealthDotLabel())
-        .font(.caption)
+        .textStyle(.caption)
         .foregroundStyle(.secondary)
         .monospacedDigit()
         .lineLimit(1)

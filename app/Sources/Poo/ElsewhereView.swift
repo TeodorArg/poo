@@ -4,6 +4,7 @@ import SwiftUI
 /// and the folders it can't see yet. Shown so the numbers add up; nothing here is cleaned.
 struct ElsewhereView: View {
     @Environment(Store.self) private var store
+    @State private var openedSettings = false
 
     var body: some View {
         let r = store.report
@@ -42,16 +43,26 @@ struct ElsewhereView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Folders macOS guards")
                             Text("Downloads, other apps' data and more, until Poo has Full Disk Access")
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                .textStyle(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer(minLength: 8)
-                        Button("Open Privacy Settings") { PrivacySettings.openFullDiskAccess() }
-                            .controlSize(.small)
+                        Button("Open System Settings") { openSettings() }
+                            .scaledControlSize(.small)
                     }
                     .help(access.joined(separator: "\n"))
                     .contextMenu {
-                        Button("Open Privacy Settings") { PrivacySettings.openFullDiskAccess() }
+                        Button("Open System Settings") { openSettings() }
                         Button("Copy Details") { Pasteboard.copy(access.joined(separator: "\n")) }
+                    }
+                    if openedSettings {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.clockwise.circle").foregroundStyle(.secondary).frame(width: 20)
+                            Text("Turned it on and nothing changed? macOS applies it after Poo reopens.")
+                                .textStyle(.caption).foregroundStyle(.secondary)
+                            Spacer(minLength: 8)
+                            Button("Quit & Reopen") { AppRelaunch.now() }
+                                .scaledControlSize(.small)
+                        }
                     }
                 }
             }
@@ -63,9 +74,15 @@ struct ElsewhereView: View {
                                        description: Text("Everything Poo found is in your dev folders and caches."))
             }
         }
+        .animation(.smooth, value: openedSettings)
         .navigationTitle("Elsewhere on This Mac")
         .navigationSubtitle("Not Poo's to clean")
         .task { await store.loadPurgeable() }
+    }
+
+    private func openSettings() {
+        openedSettings = true
+        PrivacySettings.openFullDiskAccess()
     }
 
     /// Size shown in the sidebar.
@@ -90,14 +107,14 @@ struct ElsewhereRow: View {
             Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 20)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).lineLimit(1)
-                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Text(detail).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 8)
             if let bytes { Text(Fmt.bytes(bytes)).monospacedDigit().foregroundStyle(.secondary) }
             if let settings {
-                Button("Manage…") { open(settings) }.controlSize(.small)
+                Button("Manage…") { open(settings) }.scaledControlSize(.small)
             } else if let path {
-                Button("Reveal") { reveal(path) }.controlSize(.small)
+                Button("Reveal") { reveal(path) }.scaledControlSize(.small)
             }
         }
         .padding(.vertical, 2)

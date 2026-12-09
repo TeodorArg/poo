@@ -39,6 +39,11 @@ pub fn report(ctx: &Ctx, rescan: bool, opts: ScanOptions) -> Result<Report> {
             return Ok(cached.unwrap());
         }
     }
+    // One scan at a time; one that finished while this waited serves.
+    let _lock = match scan::scan_turn(scan::reusable(&opts)) {
+        scan::ScanTurn::Done(r) => return Ok(r),
+        scan::ScanTurn::Go(lock) => lock,
+    };
     let r = if opts.full {
         scan::scan(&ctx.cfg, &ctx.cat, &opts)
     } else if let Some(r) = scan::scan_incremental(&ctx.cfg, &ctx.cat, &opts) {
@@ -56,7 +61,10 @@ pub fn report(ctx: &Ctx, rescan: bool, opts: ScanOptions) -> Result<Report> {
 /// The report to clean picked items from. Items picked by id come from a report someone just
 /// looked at, so the cached one (within `scan.cache_minutes`) serves when it has them all:
 /// no walk before the clean, which re-checks each item anyway (its rule still matches, the
-/// floor, guards, running builds). Missing ids or an old cache fall back to `report`.
+/// floor, guards, running builds and apps, agents and recent git activity in worktrees). A
+/// cached report older than a couple of minutes is first brought up to date from the
+/// file-change journal, which only measures what changed; when the journal cannot help, the
+/// cached one still serves. Missing ids or an old cache fall back to `report`.
 pub fn report_for_ids(ctx: &Ctx, keys: &[String], opts: ScanOptions) -> Result<Report> {
     let cached = scan::load_report().filter(|r| {
         r.version == crate::VERSION
@@ -64,10 +72,20 @@ pub fn report_for_ids(ctx: &Ctx, keys: &[String], opts: ScanOptions) -> Result<R
             && keys.iter().all(|k| find_item(r, k).is_some())
     });
     match cached {
-        Some(r) => Ok(r),
+        Some(r) if now() - r.scanned_at < IDS_FRESH_SECS => Ok(r),
+        Some(r) => match scan::scan_incremental(&ctx.cfg, &ctx.cat, &opts) {
+            Some(fresh) => {
+                scan::save_report(&fresh)?;
+                Ok(fresh)
+            }
+            None => Ok(r),
+        },
         None => report(ctx, false, opts),
     }
 }
+
+/// How old a cached report a clean by id uses as it is, before asking the journal.
+const IDS_FRESH_SECS: i64 = 120;
 
 /// Re-applies classification-independent changes (plans) to a cached report after config edits.
 pub fn refresh_plans(ctx: &Ctx, r: &mut Report) {
@@ -172,7 +190,12 @@ pub fn make_plan(ctx: &Ctx, r: &Report, id: &str, target: Option<u64>, f: &Filte
 /// Removes cleaned items from the cached report so follow-up commands stay accurate.
 pub fn forget_cleaned(ctx: &Ctx, r: &mut Report, res: &crate::clean::CleanResult) {
     let gone: std::collections::HashSet<&str> =
-        res.results.iter().filter(|x| x.status == "cleaned").map(|x| x.path.as_str()).collect();
+        res.results
+            .iter()
+            // Already gone (removed outside poo since the scan) is just as gone: never offer it again.
+            .filter(|x| x.status == "cleaned" || x.reason.as_deref() == Some(crate::clean::GONE))
+            .map(|x| x.path.as_str())
+            .collect();
     if gone.is_empty() {
         return;
     }
@@ -288,6 +311,9 @@ pub fn explain(ctx: &Ctx, r: Option<&Report>, raw: &str) -> Value {
     let ignored = p.parent().map(|parent| {
         std::process::Command::new("git")
             .args(["-C", &parent.to_string_lossy(), "check-ignore", "-q", &p.to_string_lossy()])
+            // Outside a repo git says "fatal: not a git repository": that just means no.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
@@ -324,12 +350,113 @@ pub fn set_config_key(cfg: &Config, key: &str, value: &str) -> Result<Config> {
     Ok(new)
 }
 
+/// Resets one dotted key to its default.
+pub fn unset_config_key(cfg: &Config, key: &str) -> Result<Config> {
+    let mut root = toml::Value::try_from(cfg)?;
+    let parts: Vec<&str> = key.split('.').collect();
+    let mut cur = &mut root;
+    for (i, part) in parts.iter().enumerate() {
+        let table = cur.as_table_mut().ok_or_else(|| anyhow!("`{}` is not a table", parts[..i].join(".")))?;
+        if i == parts.len() - 1 {
+            if table.remove(*part).is_none() {
+                bail!("no config key `{}`", key);
+            }
+            break;
+        }
+        cur = table.get_mut(*part).ok_or_else(|| anyhow!("no config key `{}`", key))?;
+    }
+    root.try_into().map_err(|e| anyhow!("resetting {}: {}", key, e))
+}
+
+const SAFETY_LISTS: [&str; 3] = ["safety.keep", "safety.check_first", "safety.disposable"];
+
+/// Adds entries to (or removes them from) a list key such as `safety.keep` or `scan.exclude`.
+/// An entry added to one safety list leaves the other two, so it has one meaning.
+pub fn edit_config_list(cfg: &Config, cat: &Catalog, key: &str, values: &[String], add: bool) -> Result<Config> {
+    let current = serde_json::to_value(cfg)?;
+    let mut cur = &current;
+    for k in key.split('.') {
+        cur = cur.get(k).ok_or_else(|| anyhow!("no config key `{}`", key))?;
+    }
+    let mut list: Vec<String> = match cur {
+        Value::Array(a) => a.iter().map(|v| v.as_str().map(String::from).ok_or_else(|| anyhow!("`{}` is not a list of strings", key))).collect::<Result<_>>()?,
+        _ => bail!("`{}` is not a list; use `poo config set`", key),
+    };
+    let safety = SAFETY_LISTS.contains(&key);
+    let mut out = cfg.clone();
+    let home = crate::util::home().to_string_lossy().trim_end_matches('/').to_string();
+    for v in values {
+        let mut v = v.trim().to_string();
+        // Folders under home are kept as ~/…, readable and the same on every Mac.
+        if v == home || v.starts_with(&format!("{}/", home)) {
+            v = format!("~{}", &v[home.len()..]);
+        }
+        if add {
+            if safety {
+                crate::safety::validate(&v, cat).map_err(|e| anyhow!("{}: {}", v, e))?;
+                for other in SAFETY_LISTS.iter().filter(|k| **k != key) {
+                    let l = safety_list(&mut out, other);
+                    l.retain(|e| e != &v);
+                }
+            }
+            if !list.contains(&v) {
+                list.push(v);
+            }
+        } else {
+            let before = list.len();
+            list.retain(|e| e != &v);
+            if list.len() == before {
+                bail!("`{}` is not in {}", v, key);
+            }
+        }
+    }
+    let toml_list = toml::Value::Array(list.into_iter().map(toml::Value::String).collect());
+    set_config_key(&out, key, &toml_list.to_string())
+}
+
+fn safety_list<'a>(cfg: &'a mut Config, key: &str) -> &'a mut Vec<String> {
+    match key {
+        "safety.keep" => &mut cfg.safety.keep,
+        "safety.check_first" => &mut cfg.safety.check_first,
+        _ => &mut cfg.safety.disposable,
+    }
+}
+
+/// Values serde accepts but poo does not: refused when set, so a typo never loosens safety.
+pub fn check_config(old: &Config, new: &Config, cat: &Catalog) -> Result<()> {
+    let t = new.safety.auto_max_tier;
+    if t.rank() > Tier::Warm.rank() {
+        bail!("safety.auto_max_tier can be junk, cold, idle or warm, not {}: active, check-first and kept items never clean on their own", t.as_str());
+    }
+    let t = new.agents.auto_clean_max_tier;
+    if t.rank() > Tier::Warm.rank() {
+        bail!("agents.auto_clean_max_tier can be junk, cold, idle or warm, not {}", t.as_str());
+    }
+    for (k, (a, b)) in SAFETY_LISTS.iter().zip([(&old.safety.keep, &new.safety.keep), (&old.safety.check_first, &new.safety.check_first), (&old.safety.disposable, &new.safety.disposable)]) {
+        for e in b.iter().filter(|e| !a.contains(e)) {
+            crate::safety::validate(e, cat).map_err(|err| anyhow!("{}: {}", k, err))?;
+        }
+    }
+    if !["all", "not_in_use"].contains(&new.app.overview_items.as_str()) {
+        bail!("app.overview_items is all or not_in_use");
+    }
+    if !["grouped", "ranked", "classic"].contains(&new.app.overview_area_style.as_str()) {
+        bail!("app.overview_area_style is grouped, ranked or classic");
+    }
+    if !["default", "large", "larger", "largest"].contains(&new.app.text_size.as_str()) {
+        bail!("app.text_size is default, large, larger or largest");
+    }
+    Ok(())
+}
+
 pub fn set_rule(ctx: &Ctx, id: &str, assignments: &[String]) -> Result<Config> {
     if ctx.cat.rule(id).is_none() {
         bail!("unknown rule `{}` (see `poo rules`)", id);
     }
     let mut cfg = ctx.cfg.clone();
     let entry = cfg.rule_overrides.entry(id.to_string()).or_default();
+    // The table key names the rule; an empty id would be written out as `id = ""`.
+    entry.id = id.to_string();
     for a in assignments {
         let (k, v) = a.split_once('=').ok_or_else(|| anyhow!("expected key=value, got `{}`", a))?;
         let doc = format!("{} = {}", k.trim(), parse_toml_value(v.trim()));
@@ -453,19 +580,21 @@ pub fn add_root(cfg: &Config, path: &str) -> Result<Config> {
     let mut c = cfg.clone();
     if c.roots.is_empty() {
         // First explicit root: keep the detected ones the user was already using.
-        c.roots = crate::config::detect_roots().iter().map(|r| tilde(r)).collect();
+        c.roots = cfg.effective_roots().0.iter().map(|r| tilde(r)).collect();
     }
     let t = tilde(&p);
     if !c.roots.contains(&t) {
-        c.roots.push(t);
+        c.roots.push(t.clone());
     }
+    // A folder turned down in setup and now added on purpose: walk it after all.
+    c.scan.exclude.retain(|x| x != &t && std::fs::canonicalize(expand(x)).ok().as_ref() != Some(&p));
     Ok(c)
 }
 
 pub fn remove_root(cfg: &Config, path: &str) -> Result<Config> {
     let mut c = cfg.clone();
     if c.roots.is_empty() {
-        c.roots = crate::config::detect_roots().iter().map(|r| tilde(r)).collect();
+        c.roots = cfg.effective_roots().0.iter().map(|r| tilde(r)).collect();
     }
     let target = expand(path);
     let target = std::fs::canonicalize(&target).unwrap_or(target);
@@ -591,4 +720,60 @@ pub fn validate_mods(ctx: &Ctx) -> Value {
 
 pub fn path_exists(p: &str) -> bool {
     Path::new(&expand(p)).exists()
+}
+
+/// Something poo cleaned that came back: a sign poo cleaned it too early for this user.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Rebuilt {
+    pub path: String,
+    pub rule: String,
+    pub bucket: String,
+    /// Who cleaned it: cli, app, mcp, schedule:<id>, hook:<agent>.
+    pub actor: String,
+    /// The tier it had when it was cleaned.
+    pub tier: String,
+    pub cleaned_at: i64,
+    /// Seconds from the clean to the first sign of use afterwards.
+    pub back_after_secs: i64,
+    pub bytes_now: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// Items cleaned in the last `days` that exist again and were used after the clean,
+/// newest clean first. One entry per path.
+pub fn rebuilt_after_clean(report: &Report, days: i64) -> Vec<Rebuilt> {
+    let since = now() - days * 86400;
+    let by_path: std::collections::HashMap<&str, &Item> = report.items.iter().map(|i| (i.path.as_str(), i)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    for e in crate::clean::history(5000) {
+        let at = e["at"].as_i64().unwrap_or(0);
+        if at < since {
+            break;
+        }
+        // Skips and failures carry a status; cleans do not.
+        // Junk regrowing costs nothing: only things that needed a rebuild count.
+        if e.get("status").is_some() || e["bytes"].as_u64().unwrap_or(0) == 0 || e["tier"] == "junk" {
+            continue;
+        }
+        let path = e["path"].as_str().unwrap_or_default();
+        if path.contains("://") || !seen.insert(path.to_string()) {
+            continue;
+        }
+        let Some(item) = by_path.get(path) else { continue };
+        let Some(used) = item.last_used.filter(|u| *u > at) else { continue };
+        out.push(Rebuilt {
+            path: path.to_string(),
+            rule: e["rule"].as_str().unwrap_or(&item.rule).to_string(),
+            bucket: item.bucket.clone(),
+            actor: e["actor"].as_str().unwrap_or("").to_string(),
+            tier: e["tier"].as_str().unwrap_or("").to_string(),
+            cleaned_at: at,
+            back_after_secs: used - at,
+            bytes_now: item.bytes,
+            project: item.project.clone(),
+        });
+    }
+    out
 }

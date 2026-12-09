@@ -20,9 +20,30 @@ enum Onboarding {
 
     static var isBundled: Bool { Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app" }
 
-    /// Reading the TCC folder works only with Full Disk Access, and never prompts.
+    /// Whether `path` is `root` or inside it, by whole path components: `~/dev` holds
+    /// `~/dev/app` but not `~/dev2`.
+    static func path(_ path: String, isIn root: String) -> Bool {
+        func norm(_ p: String) -> String {
+            var p = (p as NSString).expandingTildeInPath
+            while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
+            return p
+        }
+        let r = norm(root), p = norm(path)
+        return p == r || p.hasPrefix(r == "/" ? r : r + "/")
+    }
+
+    /// Folders only Full Disk Access can list; the first that exists decides. macOS 27 has
+    /// no per-user TCC folder, so the others carry the check there. Same list as the CLI's
+    /// `util::FULL_DISK_ACCESS_PROBES`. Never prompts.
     static var hasFullDiskAccess: Bool {
-        (try? FileManager.default.contentsOfDirectory(atPath: NSHomeDirectory() + "/Library/Application Support/com.apple.TCC")) != nil
+        for rel in ["Library/Application Support/com.apple.TCC", "Library/Safari", "Library/Mail", "Library/Messages"] {
+            if let dir = opendir(NSHomeDirectory() + "/" + rel) {
+                closedir(dir)
+                return true
+            }
+            if errno != ENOENT { return false }
+        }
+        return false
     }
 }
 
@@ -31,6 +52,7 @@ enum Onboarding {
 /// underneath from the first second, so the last step shows real numbers.
 struct OnboardingView: View {
     @Environment(Store.self) private var store
+    @Environment(Updater.self) private var updater
     @Environment(Navigation.self) private var nav
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
@@ -53,16 +75,23 @@ struct OnboardingView: View {
     }
 
     @State private var step: Step = .welcome
-    @State private var fullDiskAccess = Onboarding.hasFullDiskAccess
     @State private var openedSettings = false
     @State private var justGranted = false
     @State private var nightly = true
     @State private var guardOn = true
     @State private var notify = true
-    @State private var loginItem = SMAppService.mainApp.status == .enabled
+    /// The routine toggles show what's set up, once per visit (Run Setup Again).
+    @State private var routinesLoaded = false
+    @State private var loginItem = LoginItem.state
     @State private var loginError: String?
     @State private var working = false
     @State private var cliState = CommandLineTool.State.notInstalled
+    /// Why the dev folder list couldn't be read.
+    @State private var rootsError: String?
+    /// This copy of Poo has no CLI to run.
+    @State private var engineMissing = PooCLI.binary == nil
+
+    private var fullDiskAccess: Bool { store.fullDiskAccess }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -103,12 +132,13 @@ struct OnboardingView: View {
                 step = s
             }
             // The first look starts now, with whatever Poo can read, so later steps have numbers.
-            if store.report == nil, !store.scanning { Task { await store.scan() } }
+            if store.report == nil, !store.scanning, !engineMissing { Task { await store.scan() } }
         }
         .onChange(of: step) { _, s in savedStep = s.rawValue }
         .task(id: step) { await load() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshAccess()
+            loginItem = LoginItem.state
         }
     }
 
@@ -133,7 +163,20 @@ struct OnboardingView: View {
                     .keyboardShortcut(.cancelAction)
             }
             Spacer()
-            if store.scanning {
+            if let e = store.error {
+                // Something the CLI refused (a folder, a routine): one line, the rest on hover.
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(e).lineLimit(1).truncationMode(.middle)
+                    Button { store.error = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Dismiss")
+                }
+                .textStyle(.caption)
+                .foregroundStyle(.secondary)
+                .help(e)
+                .frame(maxWidth: 340)
+            } else if store.scanning {
                 // One quiet line: the first look keeps going while you set things up.
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
@@ -141,7 +184,7 @@ struct OnboardingView: View {
                         .monospacedDigit()
                         .contentTransition(.numericText())
                 }
-                .font(.caption)
+                .textStyle(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .fixedSize()
@@ -158,7 +201,7 @@ struct OnboardingView: View {
 
     private func header(_ subtitle: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(step.title).font(.title.weight(.semibold))
+            Text(step.title).textStyle(.title, weight: .semibold)
             Text(subtitle).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .padding(.bottom, 8)
@@ -173,28 +216,36 @@ struct OnboardingView: View {
                 .resizable()
                 .frame(width: 96, height: 96)
             VStack(spacing: 6) {
-                Text("Welcome to Poo").font(.largeTitle.weight(.semibold))
+                Text("Welcome to Poo").textStyle(.largeTitle, weight: .semibold)
                 Text("Finds the space your dev tools leave behind and frees it, without touching anything you use.")
-                    .font(.title3)
+                    .textStyle(.title3)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 420)
             }
             VStack(alignment: .leading, spacing: 10) {
                 bullet("hammer", "Build output, caches, simulators and old worktrees")
-                bullet("checkmark.shield", "Nothing goes without your review")
+                bullet("checkmark.shield", "You decide how far it goes")
                 bullet("archivebox", "Uncommitted work is backed up first")
             }
             .padding(.top, 4)
             Spacer(minLength: 0)
+            if engineMissing {
+                Label("Poo's engine is missing from this copy. Reinstall Poo from poo.morajabi.com.", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 420)
+            }
             Button { go(1) } label: {
                 Text("Get Started").frame(width: 200)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.extraLarge)
             .keyboardShortcut(.defaultAction)
+            .disabled(engineMissing)
             Text("About a minute. Change anything later in Settings.")
-                .font(.caption)
+                .textStyle(.caption)
                 .foregroundStyle(.tertiary)
         }
         .frame(maxWidth: .infinity)
@@ -221,18 +272,19 @@ struct OnboardingView: View {
                                     ProgressView().controlSize(.mini)
                                 }
                             }
-                            .font(.callout).foregroundStyle(.secondary)
-                            Button { Task { await store.configure(["roots", "rm", r]); await reloadRoots() } } label: {
+                            .textStyle(.callout).foregroundStyle(.secondary)
+                            Button { removeRoot(r) } label: {
                                 Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
                             }
                             .buttonStyle(.borderless)
                             .help("Don't look in this folder")
+                            .accessibilityLabel("Stop looking in \(Fmt.tilde(r))")
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)
                         .contextMenu {
                             Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: r)]) }
-                            Button("Remove") { Task { await store.configure(["roots", "rm", r]); await reloadRoots() } }
+                            Button("Remove") { removeRoot(r) }
                         }
                     }
                     if roots.roots.isEmpty {
@@ -244,13 +296,24 @@ struct OnboardingView: View {
                 }
                 .card()
                 .animation(.default, value: store.report?.projects.count)
+            } else if let rootsError {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Poo couldn't read your dev folders.", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(rootsError).textStyle(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Try Again") { Task { await reloadRoots() } }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .card()
             } else {
-                ProgressView().controlSize(.small)
+                ProgressView().scaledControlSize(.small)
             }
             Button { pickFolder() } label: { Label("Add Folder…", systemImage: "plus") }
             Spacer(minLength: 0)
             Text("Poo also checks the caches your tools keep in your Library, wherever your code is.")
-                .font(.caption).foregroundStyle(.secondary)
+                .textStyle(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -266,7 +329,7 @@ struct OnboardingView: View {
                         .foregroundStyle(.green)
                         .symbolEffect(.bounce, value: justGranted)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Full Disk Access is on").font(.title3.weight(.semibold))
+                        Text("Full Disk Access is on").textStyle(.title3, weight: .semibold)
                         Text(justGranted ? "Poo is taking another look with everything in view." : "Poo can see the whole disk.")
                             .foregroundStyle(.secondary)
                     }
@@ -287,7 +350,7 @@ struct OnboardingView: View {
                     numbered(2, "Turn on Poo in Full Disk Access") {
                         if Onboarding.isBundled {
                             HStack(spacing: 8) {
-                                Text("Not in the list? Drag it in:").font(.caption).foregroundStyle(.secondary)
+                                Text("Not in the list? Drag it in:").textStyle(.caption).foregroundStyle(.secondary)
                                 AppTile()
                             }
                         }
@@ -295,7 +358,7 @@ struct OnboardingView: View {
                     numbered(3, "Come back here") {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.mini)
-                            Text("Poo notices on its own.").font(.caption).foregroundStyle(.secondary)
+                            Text("Poo notices on its own.").textStyle(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -306,16 +369,19 @@ struct OnboardingView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.clockwise.circle").foregroundStyle(.secondary)
                         Text("Turned it on and nothing changed? macOS applies it after Poo reopens.")
-                            .font(.callout).foregroundStyle(.secondary)
+                            .textStyle(.callout).foregroundStyle(.secondary)
                         Spacer()
-                        Button("Quit & Reopen") { relaunch() }
+                        Button("Quit & Reopen") {
+                            savedStep = Step.access.rawValue
+                            AppRelaunch.now()
+                        }
                     }
                     .transition(.opacity)
                 }
             }
             Spacer(minLength: 0)
             Label("Poo only reads to measure. It never sends your files anywhere.", systemImage: "lock")
-                .font(.caption).foregroundStyle(.secondary)
+                .textStyle(.caption).foregroundStyle(.secondary)
         }
         .animation(.smooth, value: fullDiskAccess)
         .animation(.smooth, value: openedSettings)
@@ -331,7 +397,7 @@ struct OnboardingView: View {
     private func numbered<C: View>(_ n: Int, _ title: String, @ViewBuilder _ content: () -> C) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Text("\(n)")
-                .font(.callout.weight(.semibold))
+                .textStyle(.callout, weight: .semibold)
                 .foregroundStyle(.white)
                 .frame(width: 22, height: 22)
                 .background(Circle().fill(Color.accentColor))
@@ -346,7 +412,7 @@ struct OnboardingView: View {
 
     private var routines: some View {
         VStack(alignment: .leading, spacing: 12) {
-            header("Poo can clean on its own, only what nothing is using. You can watch every run in Settings.")
+            header("Poo can clean on its own. It starts with what nothing is using, and only goes further when the disk is almost full.")
             VStack(spacing: 0) {
                 toggleRow("moon.stars", "Nightly cleanup", "Every night at 03:30", $nightly)
                 Divider().padding(.leading, 44)
@@ -357,14 +423,23 @@ struct OnboardingView: View {
             }
             .card()
             VStack(spacing: 0) {
-                toggleRow("menubar.rectangle", "Show in the menu bar", "Free space at a glance, one click to clean", $showInMenuBar)
+                toggleRow("menubar.rectangle", "Show in the menu bar", "Free space at a glance, one click to clean", Binding(get: { showInMenuBar }, set: { on in
+                    showInMenuBar = on
+                    AppPrefsSync.write("menubar.show", on)
+                }))
                 Divider().padding(.leading, 44)
                 toggleRow("power", "Open at login", "Keeps the menu bar and the guard running",
-                          Binding(get: { loginItem }, set: { setLogin($0) }))
+                          Binding(get: { loginItem.isOn }, set: { setLogin($0) }))
+                    .disabled(working)
             }
             .card()
             if let loginError {
-                Text(loginError).font(.caption).foregroundStyle(.secondary)
+                Text(loginError).textStyle(.caption).foregroundStyle(.secondary)
+            } else if loginItem == .needsApproval {
+                HStack(spacing: 8) {
+                    Text(LoginItem.approvalHint).textStyle(.caption).foregroundStyle(.secondary)
+                    Button("Open System Settings") { LoginItem.openSettings() }.scaledControlSize(.small)
+                }
             }
             Spacer(minLength: 0)
         }
@@ -376,7 +451,8 @@ struct OnboardingView: View {
                 Image(systemName: symbol).foregroundStyle(Color.accentColor).frame(width: 20)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title)
-                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                    Text(detail).textStyle(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
             }
@@ -400,11 +476,11 @@ struct OnboardingView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Skill and MCP server")
                         Text(detected.isEmpty ? "No coding agents found" : detected.map(\.name).joined(separator: ", "))
-                            .font(.caption).foregroundStyle(.secondary)
+                            .textStyle(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if !detected.isEmpty && detected.allSatisfy({ $0.skill_current && $0.mcp_registered }) {
-                        Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.callout)
+                        Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green).textStyle(.callout)
                     } else {
                         Button("Install") {
                             working = true
@@ -427,7 +503,7 @@ struct OnboardingView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Clean up after agents")
                                 Text("When a session ends in a worktree whose work landed, clean its build output. Never code.")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .textStyle(.caption).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
@@ -454,7 +530,7 @@ struct OnboardingView: View {
                     store.flash("Copied")
                 }
                 Text(store.toast ?? "Paste it into your agent to tune Poo to your projects.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .textStyle(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
         }
@@ -478,7 +554,7 @@ struct OnboardingView: View {
                     case .unavailable: Text("Not bundled in this build")
                     }
                 }
-                .font(.caption).foregroundStyle(.secondary)
+                .textStyle(.caption).foregroundStyle(.secondary)
                 .textSelection(.enabled)
             }
             Spacer()
@@ -490,7 +566,7 @@ struct OnboardingView: View {
                     store.flash("Copied. Paste it in Terminal.")
                 }
             case .linked, .separate:
-                Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.callout)
+                Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green).textStyle(.callout)
             case .notInstalled:
                 Button("Install") {
                     if let err = CommandLineTool.linkNow() { store.flash(err) }
@@ -520,7 +596,7 @@ struct OnboardingView: View {
                         .monospacedDigit()
                         .contentTransition(.numericText())
                     Text(safe > 0 ? "you can free right now, nothing in use" : "Nothing needs cleaning. Poo keeps watching.")
-                        .font(.title3).foregroundStyle(.secondary)
+                        .textStyle(.title3).foregroundStyle(.secondary)
                 }
                 if !areas.isEmpty {
                     VStack(spacing: 0) {
@@ -539,6 +615,16 @@ struct OnboardingView: View {
                     .card()
                     .frame(maxWidth: 400)
                 }
+                VStack(spacing: 0) {
+                    toggleRow("arrow.down.circle", "Auto-update (recommended)", "Installs quietly while you're away",
+                              Binding(get: { autoUpdate }, set: { setAutoUpdate($0) }))
+                    Divider().padding(.leading, 44)
+                    toggleRow("ladybug", "Anonymous error reports", "No files, paths or names, ever",
+                              Binding(get: { store.telemetryEnabled ?? false }, set: { on in Task { await store.setTelemetry(on) } }))
+                }
+                .card()
+                .frame(maxWidth: 400)
+                .task { await store.loadTelemetry() }
                 Spacer(minLength: 0)
                 HStack(spacing: 12) {
                     Button("Done") { finish(review: false) }
@@ -557,13 +643,66 @@ struct OnboardingView: View {
                 }
                 Label(showInMenuBar ? "Poo lives in your menu bar, at the top right." : "Open Poo from the Dock or Spotlight any time.",
                       systemImage: showInMenuBar ? "arrow.up.right" : "dock.rectangle")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .textStyle(.caption).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
             .transition(.opacity)
-        } else {
+        } else if store.scanning || store.report != nil {
             ScanProgressView()
+        } else {
+            firstLookFailed
         }
+    }
+
+    /// Checks and installs together: one switch for "updates happen on their own".
+    private var autoUpdate: Bool {
+        !updater.enabled || (updater.automaticallyChecks && updater.automaticallyDownloads)
+    }
+
+    private func setAutoUpdate(_ on: Bool) {
+        if updater.enabled {
+            updater.automaticallyChecks = on
+            updater.automaticallyDownloads = on
+        }
+        let v = on ? "true" : "false"
+        // One after the other: two writers at once could lose one of the keys.
+        Task {
+            _ = try? await PooCLI.run(["config", "set", "updates.check", v])
+            _ = try? await PooCLI.run(["config", "set", "updates.auto", v])
+        }
+    }
+
+    /// The first scan failed (or the CLI is missing): say so, and let setup end anyway.
+    private var firstLookFailed: some View {
+        VStack(spacing: 14) {
+            Spacer(minLength: 0)
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 36))
+                .foregroundStyle(.orange)
+            Text("Poo couldn't finish its first look.")
+                .textStyle(.title2, weight: .semibold)
+            if let e = store.scanError ?? (engineMissing ? "Poo's engine is missing from this copy. Reinstall Poo from poo.morajabi.com." : nil) {
+                Text(e)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 440)
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 12) {
+                Button("Finish Anyway") { finish(review: false) }
+                    .controlSize(.large)
+                Button("Try Again") { Task { await store.scan() } }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(engineMissing)
+            }
+            Text("Poo tries again on its own later. Settings has the rest.")
+                .textStyle(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: Pieces
@@ -574,13 +713,13 @@ struct OnboardingView: View {
         } icon: {
             Image(systemName: symbol).foregroundStyle(Color.accentColor).frame(width: 22)
         }
-        .font(.body)
+        .textStyle(.body)
     }
 
     /// nil while the first scan hasn't counted projects yet.
     private func projectCount(_ root: String) -> Int? {
         guard let r = store.report else { return nil }
-        return r.projects.filter { $0.path.hasPrefix(root) }.count
+        return r.projects.filter { Onboarding.path($0.path, isIn: root) }.count
     }
 
     // MARK: Actions
@@ -591,47 +730,53 @@ struct OnboardingView: View {
         case .agents:
             store.integrations = (try? await PooCLI.json(IntegrationStatus.self, ["integration", "status"]))?.targets ?? []
             await store.loadHooks()
-        case .routines: await store.loadSchedules()
+        case .routines:
+            await store.loadSchedules()
+            await store.loadAppPrefs()
+            loadRoutines()
         default: break
         }
     }
 
-    private func reloadRoots() async {
-        store.roots = try? await PooCLI.json(RootsInfo.self, ["roots"])
+    /// The toggles start from what's set up: on a first run (nothing yet) both routines are
+    /// suggested; after that they show each schedule as it is.
+    private func loadRoutines() {
+        guard !routinesLoaded else { return }
+        routinesLoaded = true
+        notify = store.notifyCleans
+        guard Onboarding.isDone || !store.schedules.isEmpty else { return }
+        nightly = store.schedules.first { $0.id == "nightly" }?.schedule.enabled ?? false
+        guardOn = store.schedules.first { $0.id == "guard" }?.schedule.enabled ?? false
     }
 
-    private func refreshAccess() {
-        let now = Onboarding.hasFullDiskAccess
-        guard now != fullDiskAccess else { return }
-        fullDiskAccess = now
-        if now {
-            justGranted = true
-            // Folders that were hidden are readable now: walk everything once.
-            Task {
-                while store.scanning { try? await Task.sleep(for: .milliseconds(300)) }
-                await store.scan(full: true)
-            }
+    private func reloadRoots() async {
+        rootsError = nil
+        do {
+            store.roots = try await PooCLI.json(RootsInfo.self, ["roots"])
+        } catch {
+            rootsError = error.localizedDescription
         }
     }
 
-    private func relaunch() {
-        savedStep = Step.access.rawValue
-        let path = Bundle.main.bundlePath
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "sleep 1; open \"\(path)\""]
-        try? p.run()
-        NSApp.terminate(nil)
+    private func removeRoot(_ r: String) {
+        Task {
+            await store.configure(["roots", "rm", r])
+            await reloadRoots()
+            // Counts and the last step follow the folders that are left.
+            await store.scan()
+        }
+    }
+
+    private func refreshAccess() {
+        if store.refreshAccess() { justGranted = true }
     }
 
     private func setLogin(_ on: Bool) {
-        do {
-            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-            loginItem = on
-            loginError = nil
-        } catch {
-            loginItem = SMAppService.mainApp.status == .enabled
-            loginError = Onboarding.isBundled ? error.localizedDescription : "Available when Poo runs from Applications."
+        working = true
+        Task {
+            loginError = await LoginItem.set(on)
+            loginItem = LoginItem.state
+            working = false
         }
     }
 
@@ -663,15 +808,21 @@ struct OnboardingView: View {
         if let next = Step(rawValue: step.rawValue + delta) { step = next }
     }
 
+    /// Makes the schedules match the toggles: adds, turns on or turns off each one.
     private func applyRoutines() async {
         AppDelegate.updateActivationPolicy(windowOpen: true)
-        let existing = Set(store.schedules.map(\.id))
-        if nightly && !existing.contains("nightly") {
-            await store.configure(["schedule", "add", "nightly"])
+        let existing = Dictionary(store.schedules.map { ($0.id, $0.schedule.enabled) }, uniquingKeysWith: { a, _ in a })
+        func sync(_ id: String, _ on: Bool, add: [String]) async {
+            switch (existing[id], on) {
+            case (nil, true): await store.configure(add)
+            case (false?, true): await store.configure(["schedule", "enable", id])
+            case (true?, false): await store.configure(["schedule", "disable", id])
+            default: break
+            }
         }
-        if guardOn && !existing.contains("guard") {
-            await store.configure(["schedule", "add", "guard", "--preset", "guard", "--when-free-below", "5G", "--target-free", "20G"])
-        }
+        await sync("nightly", nightly, add: ["schedule", "add", "nightly"])
+        await sync("guard", guardOn, add: ["schedule", "add", "guard", "--preset", "guard", "--when-free-below", "5G", "--target-free", "20G"])
+        if notify != store.notifyCleans { await store.setNotifyCleans(notify) }
         if notify && (nightly || guardOn) && Onboarding.isBundled {
             _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
         }
@@ -700,7 +851,7 @@ struct AppTile: View {
             Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
                 .resizable()
                 .frame(width: 28, height: 28)
-            Text(FileManager.default.displayName(atPath: url.path)).font(.callout)
+            Text(FileManager.default.displayName(atPath: url.path)).textStyle(.callout)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)

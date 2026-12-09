@@ -1,6 +1,8 @@
 //! Git repos, linked worktrees and ignored folders.
 
-use crate::util::run_capture;
+use crate::util::{run_capture, run_capture_bytes};
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -89,8 +91,8 @@ pub fn last_activity(checkout: &Path) -> Option<i64> {
 /// Uncommitted work in a checkout: modified tracked files, and untracked paths that are
 /// not build output poo already knows about (agents often leave .dd or build/ unignored).
 pub struct DirtyState {
-    pub modified: Vec<String>,
-    pub untracked: Vec<String>,
+    pub modified: Vec<OsString>,
+    pub untracked: Vec<OsString>,
 }
 
 impl DirtyState {
@@ -104,39 +106,172 @@ impl DirtyState {
             parts.push(format!("{} modified file{}", m, if m == 1 { "" } else { "s" }));
         }
         if !self.untracked.is_empty() {
-            let shown: Vec<&str> = self.untracked.iter().take(3).map(|s| s.as_str()).collect();
+            let shown: Vec<String> = self.untracked.iter().take(3).map(|s| s.to_string_lossy().into_owned()).collect();
             parts.push(format!("untracked {}{}", shown.join(", "), if self.untracked.len() > 3 { ", ..." } else { "" }));
         }
         parts.join("; ")
     }
 }
 
+fn nul_paths(output: &[u8]) -> impl Iterator<Item = &OsStr> {
+    output.split(|&b| b == 0).filter(|path| !path.is_empty()).map(OsStr::from_bytes)
+}
+
 pub fn dirty_state(checkout: &Path, artifacts: &[PathBuf]) -> Option<DirtyState> {
-    let out = git(checkout, &["status", "--porcelain", "--ignore-submodules=dirty", "-uno"], 20)?;
-    let modified: Vec<String> = out
-        .lines()
-        .filter(|l| l.len() > 3)
-        .map(|l| {
-            let p = &l[3..];
-            // Renames print "old -> new"; the new path is what exists.
-            p.rsplit(" -> ").next().unwrap_or(p).trim_matches('"').to_string()
-        })
-        .collect();
-    let untracked_out = git(checkout, &["ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory"], 20)?;
-    let untracked = untracked_out
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter(|l| {
-            let abs = checkout.join(l.trim_end_matches('/'));
-            !artifacts.iter().any(|a| abs.starts_with(a) || a.starts_with(&abs))
-        })
-        .map(String::from)
-        .collect();
+    let dir = checkout.to_str()?;
+    // -z prints paths raw (no C quoting) and a rename as "XY new\0old\0": both sides go
+    // in, so stashing takes the deletion of the old path along with the new one.
+    let status = run_capture_bytes(&["git", "--no-optional-locks", "-C", dir, "status", "--porcelain", "-z", "--ignore-submodules=dirty", "-uno"], 20)?;
+    let mut modified: Vec<OsString> = Vec::new();
+    let mut entries = status.split(|&b| b == 0).filter(|e| !e.is_empty());
+    while let Some(entry) = entries.next() {
+        if entry.len() <= 3 {
+            continue;
+        }
+        modified.push(OsStr::from_bytes(&entry[3..]).to_os_string());
+        if matches!(entry[0], b'R' | b'C') || matches!(entry[1], b'R' | b'C') {
+            if let Some(from) = entries.next() {
+                modified.push(OsStr::from_bytes(from).to_os_string());
+            }
+        }
+    }
+    let ls_files = ["git", "--no-optional-locks", "-C", dir, "ls-files", "--others", "--exclude-standard", "-z"];
+    let mut grouped_args = ls_files.to_vec();
+    grouped_args.extend(["--directory", "--no-empty-directory"]);
+    let grouped = run_capture_bytes(&grouped_args, 20)?;
+    let is_artifact = |path: &Path| artifacts.iter().any(|artifact| path.starts_with(artifact));
+    let mut untracked = Vec::new();
+    let mut mixed = Vec::new();
+    for path in nul_paths(&grouped) {
+        let absolute = checkout.join(path);
+        if is_artifact(&absolute) {
+            continue;
+        }
+        if path.as_bytes().ends_with(b"/") && artifacts.iter().any(|artifact| artifact.starts_with(&absolute)) {
+            mixed.push(absolute);
+        } else {
+            untracked.push(path.to_os_string());
+        }
+    }
+    // Keep fully eligible directories grouped to avoid overflowing git stash's argument list.
+    if !mixed.is_empty() {
+        let files = run_capture_bytes(&ls_files, 20)?;
+        for path in nul_paths(&files) {
+            let absolute = checkout.join(path);
+            if mixed.iter().any(|dir| absolute.starts_with(dir)) && !is_artifact(&absolute) {
+                untracked.push(path.to_os_string());
+            }
+        }
+    }
     Some(DirtyState { modified, untracked })
 }
 
 pub fn is_dirty(checkout: &Path) -> Option<bool> {
     dirty_state(checkout, &[]).map(|d| d.is_dirty())
+}
+
+/// A checkout inside another one: a clone in vendor/, an agent's worktree under an ignored
+/// .claude/worktrees/, a submodule. Removing the outer checkout removes it too.
+#[derive(Debug, Clone)]
+pub struct Nested {
+    pub path: PathBuf,
+    /// checkout, git worktree or submodule.
+    pub kind: &'static str,
+    /// What removing it loses; None when everything in it is also somewhere else.
+    pub loses: Option<String>,
+}
+
+impl Nested {
+    /// What the user reads: "another checkout at ~/x/vendor/lib: 1 commit on no remote".
+    pub fn describe(&self) -> String {
+        format!("another {} at {}: {}", self.kind, crate::util::tilde(&self.path), self.loses.as_deref().unwrap_or("nothing that is not elsewhere"))
+    }
+}
+
+/// How many folders `nested_checkouts` looks through before it gives up.
+const NESTED_WALK_LIMIT: usize = 100_000;
+
+/// Checkouts below `checkout` (not itself), skipping the folders in `skip` (build output poo
+/// knows) and never following symlinks. A checkout that holds work is not looked inside; one
+/// that does not is, since what is inside it goes too. Err when there is too much to look at.
+pub fn nested_checkouts(checkout: &Path, skip: &[PathBuf]) -> Result<Vec<Nested>, String> {
+    let mut found = vec![];
+    let mut stack = vec![checkout.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        seen += 1;
+        if seen > NESTED_WALK_LIMIT {
+            return Err(format!("more than {} folders to look through for checkouts inside it", NESTED_WALK_LIMIT));
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut subdirs = vec![];
+        let mut has_git = false;
+        for e in rd.flatten() {
+            if e.file_name() == ".git" {
+                has_git = true;
+                continue;
+            }
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                subdirs.push(e.path());
+            }
+        }
+        if has_git && dir != checkout {
+            let n = inspect_nested(&dir);
+            let holds_work = n.loses.is_some();
+            found.push(n);
+            if holds_work {
+                continue;
+            }
+        }
+        stack.extend(subdirs.into_iter().filter(|d| !skip.contains(d)));
+    }
+    Ok(found)
+}
+
+/// What removing the checkout at `dir` would lose: uncommitted work, commits no remote has,
+/// a stash. A linked worktree always counts: removing it behind git's back leaves git's
+/// records of it pointing at nothing.
+fn inspect_nested(dir: &Path) -> Nested {
+    let gd = git_dir(dir);
+    let linked = gd.as_ref().is_some_and(|g| g.join("commondir").is_file());
+    let submodule = !linked && dir.join(".git").is_file() && gd.as_ref().is_some_and(|g| g.components().any(|c| c.as_os_str() == "modules"));
+    let mut loses: Vec<String> = vec![];
+    if linked {
+        loses.push("a linked git worktree; removing it from inside another leaves git's records of it behind".into());
+    }
+    match dirty_state(dir, &[]) {
+        None => loses.push("git status failed there".into()),
+        Some(d) if d.is_dirty() => loses.push(format!("uncommitted work ({})", d.summary())),
+        _ => {}
+    }
+    // A linked worktree's branches and stash live in its main repository; a clone's and a
+    // submodule's live in the folder being removed.
+    if !linked {
+        match local_only_commits(dir) {
+            Some(0) => {}
+            Some(n) => loses.push(format!("{} commit{} on no remote", n, if n == 1 { "" } else { "s" })),
+            None => loses.push("could not read its commits".into()),
+        }
+        if git(dir, &["rev-parse", "--verify", "--quiet", "refs/stash"], 5).is_some() {
+            loses.push("stashed changes".into());
+        }
+    }
+    Nested {
+        path: dir.to_path_buf(),
+        kind: if linked { "git worktree" } else if submodule { "submodule" } else { "checkout" },
+        loses: (!loses.is_empty()).then(|| loses.join("; ")),
+    }
+}
+
+/// Commits reachable from HEAD or any local branch that no remote-tracking branch has.
+fn local_only_commits(dir: &Path) -> Option<u64> {
+    let has_head = git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"], 5).is_some();
+    let mut args = vec!["rev-list", "--count"];
+    if has_head {
+        args.push("HEAD");
+    }
+    args.extend(["--branches", "--not", "--remotes"]);
+    git(dir, &args, 20)?.trim().parse().ok()
 }
 
 pub fn default_branch(repo: &Path) -> Option<String> {
@@ -219,7 +354,7 @@ fn succeeds(repo: &Path, args: &[&str]) -> bool {
 }
 
 /// The default branch refs that exist: the remote one first, it is the freshest.
-fn default_targets(repo: &Path, default: &str) -> Vec<String> {
+pub fn default_targets(repo: &Path, default: &str) -> Vec<String> {
     let local = default.trim_start_matches("origin/").to_string();
     let mut v = vec![];
     for t in [format!("origin/{}", local), default.to_string(), local] {
@@ -238,7 +373,12 @@ pub fn is_merged(repo: &Path, head: &str, default: &str) -> bool {
 /// Whether and how `head`'s work reached the default branch, from cheapest check to dearest.
 /// `branch` enables the upstream check; PR state is asked separately (see `merged_pr`).
 pub fn landed(repo: &Path, head: &str, default: &str, branch: Option<&str>) -> Option<Landed> {
-    let targets = default_targets(repo, default);
+    landed_on(repo, head, &default_targets(repo, default), branch)
+}
+
+/// `landed` against default branch refs already resolved (`default_targets`), so a scan
+/// asks once per repository rather than once per worktree.
+pub fn landed_on(repo: &Path, head: &str, targets: &[String], branch: Option<&str>) -> Option<Landed> {
     if targets.iter().any(|t| succeeds(repo, &["merge-base", "--is-ancestor", head, t])) {
         return Some(Landed::Ancestor);
     }
@@ -305,30 +445,42 @@ pub fn reachable(repo: &Path, head: &str) -> bool {
         .map_or(false, |o| !o.trim().is_empty())
 }
 
+/// `git ls-files` of everything ignored, ignored folders as one entry each ("target/").
+/// Backing up config files and moving build folders aside both read it, once.
+pub fn ignored_listing(checkout: &Path) -> Option<Vec<u8>> {
+    let dir = checkout.to_str()?;
+    run_capture_bytes(&["git", "--no-optional-locks", "-C", dir, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], 30)
+}
+
 /// Ignored files (not folders) small enough to be config: .env, Local.xcconfig, keys.
-pub fn small_ignored_files(checkout: &Path, max_bytes: u64) -> Vec<PathBuf> {
-    let Some(out) = git(checkout, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], 30) else {
-        return vec![];
-    };
-    out.split('\0')
-        .filter(|s| !s.is_empty() && !s.ends_with('/'))
-        .map(|s| checkout.join(s))
-        .filter(|p| std::fs::symlink_metadata(p).map(|m| m.is_file() && m.len() <= max_bytes).unwrap_or(false))
-        .collect()
+pub fn small_ignored_files(checkout: &Path, max_bytes: u64) -> Result<Vec<PathBuf>, String> {
+    let listing = ignored_listing(checkout).ok_or("could not list ignored files for backup")?;
+    small_ignored_files_in(checkout, &listing, max_bytes)
+}
+
+pub fn small_ignored_files_in(checkout: &Path, listing: &[u8], max_bytes: u64) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    for entry in listing.split(|&b| b == 0).filter(|s| !s.is_empty() && !s.ends_with(b"/")) {
+        let path = PathBuf::from(OsStr::from_bytes(entry));
+        let metadata = std::fs::symlink_metadata(checkout.join(&path))
+            .map_err(|e| format!("could not inspect ignored file for backup: {}", e))?;
+        if metadata.is_file() && metadata.len() <= max_bytes {
+            files.push(path);
+        }
+    }
+    Ok(files)
 }
 
 /// Ignored directories at the top of each ignored subtree, relative to the repo.
 pub fn ignored_dirs(repo: &Path) -> Vec<PathBuf> {
-    let Some(out) = git(
-        repo,
-        &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
-        30,
-    ) else {
-        return vec![];
-    };
-    out.split('\0')
-        .filter(|s| s.ends_with('/'))
-        .map(|s| repo.join(s.trim_end_matches('/')))
+    ignored_listing(repo).map(|l| ignored_dirs_in(repo, &l)).unwrap_or_default()
+}
+
+pub fn ignored_dirs_in(repo: &Path, listing: &[u8]) -> Vec<PathBuf> {
+    listing
+        .split(|&b| b == 0)
+        .filter(|s| s.ends_with(b"/"))
+        .map(|s| repo.join(OsStr::from_bytes(&s[..s.len() - 1])))
         .collect()
 }
 
@@ -342,6 +494,9 @@ pub fn agent_for_path(path: &Path, homes: &[(PathBuf, String)]) -> Option<String
     let guesses = [
         ("/.claude/worktrees/", "claude"),
         ("/.codex/worktrees/", "codex"),
+        ("/.gemini/antigravity-cli/worktrees/", "antigravity"),
+        ("/.gemini/antigravity/worktrees/", "antigravity"),
+        ("/.system_generated/worktrees/", "antigravity"),
         ("/conductor/", "conductor"),
         ("/.cursor/worktrees/", "cursor"),
         ("/.opencode/", "opencode"),

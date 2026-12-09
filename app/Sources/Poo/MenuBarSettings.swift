@@ -13,7 +13,10 @@ struct MenuBarSettingsView: View {
         Form {
             Section {
                 Toggle("Show Poo in the menu bar", isOn: $showInMenuBar)
-                    .onChange(of: showInMenuBar) { _, _ in AppDelegate.updateActivationPolicy(windowOpen: true) }
+                    .onChange(of: showInMenuBar) { _, on in
+                        AppDelegate.updateActivationPolicy(windowOpen: true)
+                        AppPrefsSync.write("menubar.show", on)
+                    }
                 LabeledContent("Preview") {
                     MenuBarLabel(store: store, preview: true)
                         .padding(.horizontal, 8)
@@ -77,7 +80,7 @@ struct MenuBarSettingsView: View {
                 Text("Panel")
             } footer: {
                 Text("Drag to reorder. Stored under [menubar] in config.toml.")
-                    .font(.caption)
+                    .textStyle(.caption)
                     .foregroundStyle(.secondary)
             }
         }

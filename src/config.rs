@@ -97,6 +97,8 @@ pub struct ScanConfig {
     pub pr_lookup: bool,
     /// relaxed | default | eager: scales every warm and idle window (x2, x1, x0.5).
     pub pace: Pace,
+    /// Anything used this recently (minutes) is active now: no plan cleans it.
+    pub hot_minutes: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -135,6 +137,7 @@ impl Default for ScanConfig {
             worktree_idle_hours: 4,
             pr_lookup: true,
             pace: Pace::Default,
+            hot_minutes: 60,
         }
     }
 }
@@ -206,6 +209,8 @@ impl Default for BackupConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct MenubarConfig {
+    /// Show Poo in the menu bar. Off: Poo is a regular Dock app.
+    pub show: bool,
     /// The status item: icon, free, not_in_use, percent_free, or several joined with `+`
     /// ("free+not_in_use"). The icon always shows when there is no text.
     pub title: String,
@@ -227,6 +232,7 @@ pub struct MenubarConfig {
 impl Default for MenubarConfig {
     fn default() -> Self {
         Self {
+            show: true,
             title: "icon".into(),
             warn: false,
             warn_below: "10%".into(),
@@ -295,6 +301,67 @@ fn yes() -> bool {
     true
 }
 
+/// What poo may treat as safe to delete, and what it cleans on its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SafetyConfig {
+    /// Highest tier schedules and the low-disk guard clean on their own: junk, cold, idle
+    /// or warm. Check-first and kept items are never cleaned on their own, whatever this says.
+    /// A guard still below its trigger after that pass goes on to items in use, least
+    /// regret first, so a full disk never waits on politeness.
+    pub auto_max_tier: Tier,
+    /// Never cleaned (kept), not even with `--include-in-use`. Folders (and what is inside
+    /// them), globs (`~/dev/**/fixtures`), `bucket:<id>`, `rule:<id>` or `tag:<tag>`.
+    pub keep: Vec<String>,
+    /// Cleaned only when someone picks them: never by schedules, the guard, hooks, or agents
+    /// without your approval. Same forms as `keep`.
+    pub check_first: Vec<String>,
+    /// Not in use as soon as nothing is using it right now: no waiting for days. Never
+    /// overrides data, kept items, protected projects or check-first rules. Same forms as `keep`.
+    pub disposable: Vec<String>,
+}
+
+impl Default for SafetyConfig {
+    fn default() -> Self {
+        Self { auto_max_tier: Tier::Idle, keep: vec![], check_first: vec![], disposable: vec![] }
+    }
+}
+
+impl SafetyConfig {
+    /// `auto_max_tier`, never above warm: hot, check-first and kept never clean on their own.
+    pub fn auto_tier(&self) -> Tier {
+        if self.auto_max_tier.rank() > Tier::Warm.rank() {
+            Tier::Warm
+        } else {
+            self.auto_max_tier
+        }
+    }
+}
+
+/// Poo.app's own preferences. The CLI reads only `notify_cleans`, for scheduled runs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AppConfig {
+    /// Open Poo.app at login. Unset: left as macOS has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_at_login: Option<bool>,
+    /// The overview's largest items: all | not_in_use.
+    pub overview_items: String,
+    /// How the overview draws areas: grouped (by what a clean costs) | ranked | classic.
+    pub overview_area_style: String,
+    /// A notification when schedules or the low-disk guard clean something. Off silences them
+    /// all; a schedule's own `notify` can still turn one off.
+    pub notify_cleans: bool,
+    /// Text size in Poo.app: default | large | larger | largest.
+    pub text_size: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self { open_at_login: None, overview_items: "all".into(), overview_area_style: "grouped".into(), notify_cleans: true, text_size: "default".into() }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
@@ -307,6 +374,7 @@ pub struct Config {
     pub bucket_overrides: BTreeMap<String, BucketSpec>,
     pub plan_overrides: BTreeMap<String, PlanSpec>,
     pub projects: BTreeMap<String, ProjectConfig>,
+    pub safety: SafetyConfig,
     pub agents: AgentsConfig,
     pub scan: ScanConfig,
     pub updates: UpdatesConfig,
@@ -316,6 +384,7 @@ pub struct Config {
     pub menubar: MenubarConfig,
     pub schedule: Vec<Schedule>,
     pub telemetry: TelemetryConfig,
+    pub app: AppConfig,
 }
 
 /// Anonymous error reports: what failed and why, never paths, names or file contents.
@@ -325,9 +394,11 @@ pub struct TelemetryConfig {
     pub enabled: bool,
 }
 
+/// Off until the user opts in: error text comes from git and the system, so poo can only
+/// promise it removes names, not that no new message shape ever carries one.
 impl Default for TelemetryConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: false }
     }
 }
 
@@ -339,8 +410,13 @@ pub const KEYS: &[(&str, &str)] = &[
     ("bucket / bucket_overrides.<id>", "Add buckets or rename, recolor, reorder or hide built-in ones."),
     ("plan_overrides.<id>", "Change a plan's tiers, max_cost, exclude_buckets or target."),
     ("projects.<path>.policy", "auto | active (keep warm) | stale (treat as unused) | protected (never touch)."),
+    ("safety.auto_max_tier", "Highest tier schedules and the low-disk guard clean on their own: junk | cold | idle | warm (default idle: what nothing is using). A guard still below its trigger after that also cleans items in use, least regret first. Check-first and kept items never clean on their own."),
+    ("safety.keep", "Never cleaned, not even with --include-in-use: folders (and everything inside), globs (~/dev/**/fixtures), bucket:<id>, rule:<id> or tag:<tag>. `poo config add safety.keep <entry>`."),
+    ("safety.check_first", "Cleaned only when someone picks them: never by schedules, the guard, agent hooks, or agents without your approval. Same forms as safety.keep."),
+    ("safety.disposable", "Not in use as soon as nothing is using it right now, no waiting for days. Never overrides data, kept items, protected projects or check-first rules. Same forms as safety.keep."),
     ("agents.auto_clean_max_tier", "Highest tier an agent may clean through MCP without asking (default cold)."),
     ("scan.pace", "relaxed | default | eager: scales every warm and idle window below, rules' own included (x2, x1, x0.5)."),
+    ("scan.hot_minutes", "Used this many minutes ago or less counts as active now: no plan cleans it (default 60)."),
     ("scan.warm_days", "Unused this many days counts as unused (default 7, rules can override)."),
     ("scan.idle_days", "Untouched this many days with nobody working there counts as idle (default 3)."),
     ("scan.keep_recent_checkouts", "Per repo, this many most recent checkouts keep their builds in use (default 2)."),
@@ -351,7 +427,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("scan.max_depth / scan.exclude / scan.min_item_bytes / scan.fresh_seconds / scan.cache_minutes", "How deep and where poo walks, the smallest item shown, how long a report is reused before it updates from the file-change journal, and how long it is reused when a full walk would be needed."),
     ("backup.config_files", "Copy small ignored files (.env, Local.xcconfig) before removing a worktree (default on)."),
     ("backup.max_file_bytes / backup.max_total_bytes", "Largest file and most per worktree copied (1 MB / 50 MB)."),
-    ("backup.stash_dirty", "Stash uncommitted work before an --include-in-use worktree removal (default on; off refuses)."),
+    ("backup.stash_dirty", "Stash uncommitted work before an --include-in-use worktree removal (default on; off refuses it, except --dangerously-include-protected, which discards the work)."),
     ("backup.rescue_branches", "Save detached commits to a poo/ branch before removing (default on)."),
     ("backup.use_trash", "Move deleted folders to the Trash instead of deleting (default off)."),
     ("backup.max_backup_bytes", "Budget for file backups; the oldest go first (default 2 GB)."),
@@ -361,14 +437,19 @@ pub const KEYS: &[(&str, &str)] = &[
     ("hooks.remove_landed_worktrees", "Also remove a landed, clean worktree from the hook (default off)."),
     ("hooks.notify", "Show a notification after a hook cleans something (default on)."),
     ("schedule", "Routine cleanups; manage with `poo schedule` (presets nightly, quick, guard, weekly)."),
+    ("menubar.show", "Show Poo in the menu bar (default on). Off: Poo is a regular Dock app."),
     ("menubar.title", "What the menu bar shows: icon | free | not_in_use | percent_free, or a mix joined with + (default icon)."),
     ("menubar.warn / menubar.warn_below", "Tint the menu bar number when free space is below this, \"10%\" or \"20G\" (default off, 10%)."),
     ("menubar.notify", "Notify once when free space falls below menubar.warn_below (default off)."),
     ("menubar.sections", "Panel sections in order: health, disk, areas, buckets, freed, schedules (default [areas])."),
     ("menubar.area_order / menubar.max_areas", "Areas in the panel by size | bucket | name, and how many before the rest fold (default size, 6)."),
-    ("telemetry.enabled", "Send anonymous error reports when a clean fails or poo crashes: the rule, the error with every path removed, poo and macOS versions, and a random install id (default on). Off, or POO_NO_TELEMETRY=1 / DO_NOT_TRACK=1, sends nothing."),
-    ("updates.check", "Check for new versions once a day, in the background, from an interactive terminal (default on)."),
-    ("updates.auto", "Install new versions in the background when poo was installed by the script (default on). Off: print a one-line hint instead. Homebrew and Poo.app installs update through brew and the app."),
+    ("telemetry.enabled", "Send anonymous error reports when a clean fails or poo crashes: the built-in rule, the error with every path and name removed, poo and macOS versions, and a random install id (default off). POO_NO_TELEMETRY=1 / DO_NOT_TRACK=1 always send nothing."),
+    ("updates.check", "Check for new versions once a day, in the background, from an interactive terminal (default on). Poo.app follows it for its own automatic update checks."),
+    ("updates.auto", "Install new versions in the background when poo was installed by the script (default on). Off: print a one-line hint instead. Poo.app follows it for downloading and installing updates on its own; Homebrew installs update through brew."),
+    ("app.open_at_login", "Open Poo.app at login (unset: left as macOS has it)."),
+    ("app.overview_items / app.overview_area_style", "The overview's largest items (all | not_in_use) and how it draws areas (grouped | ranked | classic)."),
+    ("app.notify_cleans", "Notify when a schedule or the low-disk guard cleans something (default on)."),
+    ("app.text_size", "Text size in Poo.app: default | large | larger | largest (View › Make Text Bigger)."),
 ];
 
 /// Common places developers keep projects. Used when no roots are configured.
@@ -435,7 +516,20 @@ impl Config {
                 .collect();
             return (roots, false);
         }
-        (detect_roots(), true)
+        // Folders turned down in `poo setup` are in scan.exclude: never walked.
+        let excluded: Vec<PathBuf> = self.scan.exclude.iter().map(|x| expand(x)).map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect();
+        (detect_roots().into_iter().filter(|r| !excluded.contains(r)).collect(), true)
+    }
+
+    /// The note a scan carries while no roots are configured: which folders it walked
+    /// and how to choose.
+    pub fn detected_roots_note(&self) -> String {
+        let (roots, _) = self.effective_roots();
+        if roots.is_empty() {
+            return "No dev folders to walk. Add the folder that holds your projects with `poo roots add ~/dev`, or run `poo setup`.".into();
+        }
+        let list = roots.iter().map(|r| crate::util::tilde(r)).collect::<Vec<_>>().join(", ");
+        format!("poo walks the dev folders it found: {}. Choose yours with `poo setup` (or have your coding agent run `poo setup --agent`).", list)
     }
 
     pub fn policy_for(&self, project: &str) -> ProjectPolicy {

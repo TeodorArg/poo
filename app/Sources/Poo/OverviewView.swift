@@ -66,12 +66,12 @@ struct OverviewView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("\(Fmt.bytes(d.free)) free")
-                    .font(.title2.weight(.semibold))
+                    .textStyle(.title2, weight: .semibold)
                     .monospacedDigit()
                     .contentTransition(.numericText())
                     .foregroundStyle(store.menubarWarns ? Color.orange : Color.primary)
                 Text("of \(Fmt.bytes(d.total))")
-                    .font(.callout)
+                    .textStyle(.callout)
                     .foregroundStyle(.secondary)
                     .help(d.caption + (d.trackedExceedsUsed ? ". Poo tracks some data on other volumes (simulator runtimes), so it can exceed what this disk reports as used." : ""))
                 Spacer(minLength: 8)
@@ -121,7 +121,7 @@ struct OverviewView: View {
             Text(Fmt.bytes(s.bytes)).monospacedDigit().fontWeight(.medium)
                 .contentTransition(.numericText())
         }
-        .font(.callout)
+        .textStyle(.callout)
         .lineLimit(1)
         .fixedSize()
         .contentShape(Rectangle())
@@ -212,14 +212,17 @@ struct OverviewView: View {
         let items = itemScope == "all" ? store.largest : Array(store.notInUse.prefix(12))
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Largest items").font(.headline)
-                Picker("", selection: $itemScope) {
-                    Text("Not in use").tag("notInUse")
+                Text("Largest items").textStyle(.headline)
+                Picker("", selection: Binding(get: { itemScope == "all" ? "all" : "not_in_use" }, set: { v in
+                    itemScope = v
+                    AppPrefsSync.write("app.overview_items", v)
+                })) {
+                    Text("Not in use").tag("not_in_use")
                     Text("All").tag("all")
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .controlSize(.small)
+                .scaledControlSize(.small)
                 .fixedSize()
                 Spacer()
                 Button("Browse all") { nav.browse(statuses: itemScope == "all" ? [] : [.notInUse]) }
@@ -227,7 +230,7 @@ struct OverviewView: View {
             }
             if items.isEmpty {
                 Text(itemScope == "all" ? "Nothing found yet." : "Nothing is sitting unused.")
-                    .font(.callout).foregroundStyle(.secondary).padding(.vertical, 6)
+                    .textStyle(.callout).foregroundStyle(.secondary).padding(.vertical, 6)
             } else {
                 DenseList(items) { i in
                     DenseItemRow(item: i)
@@ -238,7 +241,7 @@ struct OverviewView: View {
 
     private func header(_ title: String, action: String, perform: @escaping () -> Void) -> some View {
         HStack {
-            Text(title).font(.headline)
+            Text(title).textStyle(.headline)
             Spacer()
             Button(action, action: perform).buttonStyle(.link)
         }
@@ -247,7 +250,7 @@ struct OverviewView: View {
     @ViewBuilder
     private func footnotes(_ r: Report) -> some View {
         // Full Disk Access notes live in Elsewhere on This Mac.
-        let lines = r.warnings.filter { !$0.contains("Full Disk Access") && !$0.hasPrefix("no roots configured") } + [store.lastClean?.snapshot_note].compactMap { $0 }
+        let lines = r.warnings.filter { !$0.contains("Full Disk Access") && !$0.hasPrefix("no roots configured") && !$0.hasPrefix("poo walks the dev folders it found") && !$0.hasPrefix("No dev folders to walk") } + [store.lastClean?.snapshot_note].compactMap { $0 }
         if !lines.isEmpty || store.freedThisWeek > 0 {
             VStack(alignment: .leading, spacing: 3) {
                 if store.freedThisWeek > 0 {
@@ -256,7 +259,7 @@ struct OverviewView: View {
                 }
                 ForEach(lines, id: \.self) { Text($0) }
             }
-            .font(.caption)
+            .textStyle(.caption)
             .foregroundStyle(.secondary)
         }
     }
@@ -313,9 +316,9 @@ struct AreaRow: View {
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
                 .frame(width: 84, alignment: .leading)
-            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+            Image(systemName: "chevron.right").textStyle(.caption2).foregroundStyle(.tertiary)
         }
-        .font(.callout)
+        .textStyle(.callout)
     }
 }
 
@@ -346,7 +349,7 @@ struct DenseItemRow: View {
             SizeLabel(item: item)
                 .frame(width: 96, alignment: .trailing)
         }
-        .font(.callout)
+        .textStyle(.callout)
         .contentShape(Rectangle())
         .contextMenu { ItemContextMenu(item: item) }
     }
@@ -356,6 +359,7 @@ struct DenseItemRow: View {
 struct ItemContextMenu: View {
     @Environment(Store.self) private var store
     @Environment(Navigation.self) private var nav
+    @Environment(\.openSettings) private var openSettings
     var item: Item
 
     var body: some View {
@@ -382,9 +386,41 @@ struct ItemContextMenu: View {
             }
         }
         Divider()
+        Menu("Safety") {
+            if !item.isVirtual {
+                SafetyPicker(entry: Fmt.tilde(item.path), title: "This Folder")
+            }
+            SafetyPicker(entry: "rule:\(item.rule)", title: "Every “\(store.catalog?.rules.first { $0.id == item.rule }?.name ?? item.rule)” Item")
+            Divider()
+            Button("Cleaning Settings…") {
+                UserDefaults.standard.set("cleaning", forKey: "settingsTab")
+                openSettings()
+            }
+        }
+        Divider()
         Button("Show All “\(item.group)”") { nav.browse(bucket: item.bucket, group: item.group) }
-        Button("Turn Off Rule “\(item.rule)”") { Task { await store.configure(["rules", "disable", item.rule], rescan: true) } }
+        Button("Turn Off Rule “\(store.catalog?.rules.first { $0.id == item.rule }?.name ?? item.rule)”") {
+            Task { await store.configure(["rules", "disable", item.rule], rescan: true) }
+        }
             .help("Poo stops listing this kind of item. Turn it back on in Settings › Rules.")
+    }
+}
+
+/// Which `[safety]` list an entry is in, as an inline picker for context menus.
+struct SafetyPicker: View {
+    @Environment(Store.self) private var store
+    var entry: String
+    var title: String
+
+    var body: some View {
+        Picker(title, selection: Binding(
+            get: { store.safety?.list(for: entry)?.rawValue ?? "auto" },
+            set: { v in Task { await store.setSafety(entry, SafetyList(rawValue: v)) } }
+        )) {
+            Text("Poo Decides").tag("auto")
+            ForEach(SafetyList.allCases) { Text($0.menuTitle).tag($0.rawValue) }
+        }
+        .pickerStyle(.inline)
     }
 }
 

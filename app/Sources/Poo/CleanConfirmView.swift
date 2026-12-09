@@ -18,6 +18,8 @@ struct CleanConfirmView: View {
     var onStart: ((CleanSession) -> Void)? = nil
     @State private var plan: PlanResult?
     @State private var loading = true
+    /// Why the plan couldn't be prepared.
+    @State private var planError: String?
     @State private var mode: CleanMode = .safe
     @State private var dangerAck = false
     @State private var session: CleanSession?
@@ -29,11 +31,10 @@ struct CleanConfirmView: View {
         if let areas { all = all.filter { areas.contains(AreaSummary.key($0)) } }
         return all.sorted { $0.total_bytes > $1.total_bytes }
     }
-    private var needed: CleanMode { CleanMode.needed(for: list) }
-    private var allowed: [Item] {
+    /// What this mode cleans, out of `list`.
+    private func allowed(in list: [Item]) -> [Item] {
         list.filter { i in (i.risks ?? []).allSatisfy { r in (r.mode ?? .safe).rank <= mode.rank } }
     }
-    private var total: UInt64 { allowed.reduce(0) { $0 + $1.total_bytes } }
 
     private var title: String {
         if let areas {
@@ -54,13 +55,30 @@ struct CleanConfirmView: View {
     }
 
     private var review: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title).font(.title3.weight(.semibold))
+        // Sorted and filtered once per render, not on every use below.
+        let list = self.list
+        let allowed = allowed(in: list)
+        let needed = CleanMode.needed(for: list)
+        let total = allowed.reduce(0) { $0 + $1.total_bytes }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(title).textStyle(.title3, weight: .semibold)
             if let d = plan?.description {
-                Text(d).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(d).textStyle(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if loading && items == nil {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 200)
+            } else if let planError {
+                VStack(spacing: 8) {
+                    Label("Couldn't prepare this cleanup.", systemImage: "exclamationmark.triangle")
+                        .textStyle(.headline)
+                    Text(planError)
+                        .textStyle(.callout).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Try Again") { Task { await loadPlan() } }
+                }
+                .frame(maxWidth: .infinity, minHeight: 160)
             } else if list.isEmpty {
                 Text("Nothing to clean.").foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 120)
             } else {
@@ -69,22 +87,23 @@ struct CleanConfirmView: View {
                     let blocked = !allowedIDs.contains(i.id)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
-                            Text(i.name).lineLimit(1).truncationMode(.middle)
+                            Text(i.name).textStyle(.body).lineLimit(1).truncationMode(.middle)
                             Spacer(minLength: 8)
                             TierBadge(tier: i.tier)
-                            Text(Fmt.bytes(i.total_bytes)).monospacedDigit().frame(width: 72, alignment: .trailing)
+                            Text(Fmt.bytes(i.total_bytes)).textStyle(.body).monospacedDigit().scaledFrame(width: 72, alignment: .trailing)
                         }
                         Text(([i.comesBack] + i.reasons).joined(separator: " · "))
-                            .font(.caption).foregroundStyle(.secondary)
+                            .textStyle(.caption).foregroundStyle(.secondary)
                             .lineLimit(i.path.hasPrefix("docker://") ? nil : 1)
                         ForEach((i.risks ?? []).filter(\.isWarning), id: \.tag) { r in
                             Label(r.message, systemImage: r.isDangerous ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
-                                .font(.caption)
+                                .textStyle(.caption)
                                 .foregroundStyle(r.isDangerous ? .red : .orange)
                         }
                     }
                     .opacity(blocked ? 0.45 : 1)
                     .help(blocked ? "Skipped in this mode" : "")
+                    .textStyle(.body)
                 }
                 .frame(minHeight: 200)
                 WhatHappensView(items: allowed)
@@ -96,11 +115,11 @@ struct CleanConfirmView: View {
                             }
                         }
                         .pickerStyle(.radioGroup)
-                        Text(mode.help).font(.caption).foregroundStyle(.secondary)
+                        Text(mode.help).textStyle(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         if mode == .dangerous {
                             Toggle("I understand these items may hold work, data or running builds", isOn: $dangerAck)
-                                .toggleStyle(.checkbox).font(.caption)
+                                .toggleStyle(.checkbox).textStyle(.caption)
                         }
                     }
                 }
@@ -119,14 +138,23 @@ struct CleanConfirmView: View {
             }
         }
         .padding(20)
-        .frame(width: 620)
+        .scaledFrame(width: 620)
         .task {
             if let initialMode, initialMode != .dangerous { mode = initialMode.rank <= needed.rank ? initialMode : needed }
-            if items == nil, let planID {
-                plan = await store.plan(planID, free: free, bucket: bucket)
-            }
-            loading = false
+            await loadPlan()
         }
+    }
+
+    private func loadPlan() async {
+        guard items == nil, let planID else { loading = false; return }
+        loading = true
+        planError = nil
+        do {
+            plan = try await store.plan(planID, free: free, bucket: bucket)
+        } catch {
+            planError = error.localizedDescription
+        }
+        loading = false
     }
 }
 
@@ -148,13 +176,13 @@ struct WhatHappensView: View {
         let anyDelete = lines.contains { $0.detail.hasPrefix("Deleted permanently") }
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                Text("What happens").font(.headline)
+                Text("What happens").textStyle(.headline)
                 if anyDelete {
-                    Text("Deleted folders skip the Trash").font(.caption).foregroundStyle(.secondary)
+                    Text("Deleted folders skip the Trash").textStyle(.caption).foregroundStyle(.secondary)
                 }
             }
             if lines.isEmpty {
-                Text("Nothing will be cleaned in this mode.").font(.callout).foregroundStyle(.secondary)
+                Text("Nothing will be cleaned in this mode.").textStyle(.callout).foregroundStyle(.secondary)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
@@ -165,11 +193,11 @@ struct WhatHappensView: View {
                                     .frame(width: 16)
                                 VStack(alignment: .leading, spacing: 1) {
                                     HStack {
-                                        Text(l.title).font(.callout.weight(.medium))
+                                        Text(l.title).textStyle(.callout, weight: .medium)
                                         Spacer()
-                                        Text(Fmt.bytes(l.bytes)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                        Text(Fmt.bytes(l.bytes)).textStyle(.caption).monospacedDigit().foregroundStyle(.secondary)
                                     }
-                                    Text(Self.short(l.detail)).font(.caption).foregroundStyle(.secondary)
+                                    Text(Self.short(l.detail)).textStyle(.caption).foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
@@ -181,7 +209,7 @@ struct WhatHappensView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 if lines.contains(where: \.keepsBackup) {
                     Label("Backups stay in Poo › Backups until you prune them.", systemImage: "archivebox")
-                        .font(.caption)
+                        .textStyle(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -240,10 +268,33 @@ enum SafeguardSummary {
     }
 
     /// Drops per-item counts ("Backs up 3 files" -> "Backs up files") so items group together.
+    /// Same as removing `\b\d+\s+`, without a regular expression per sentence.
     static func normalize(_ s: String) -> String {
-        var out = s.replacingOccurrences(of: #"\b\d+\s+"#, with: "", options: .regularExpression)
-        while out.hasSuffix(".") { out.removeLast() }
-        return out
+        let c = Array(s.unicodeScalars)
+        var out = String.UnicodeScalarView()
+        var i = 0
+        let word = { (u: Unicode.Scalar) in u == "_" || u.properties.isAlphabetic || u.properties.numericType != nil }
+        let digit = { (u: Unicode.Scalar) in u.properties.numericType == .decimal }
+        while i < c.count {
+            if digit(c[i]) && (i == 0 || !word(c[i - 1])) {
+                var j = i
+                while j < c.count && digit(c[j]) { j += 1 }
+                var k = j
+                while k < c.count && c[k].properties.isWhitespace { k += 1 }
+                if k > j {
+                    i = k
+                    continue
+                }
+                out.append(contentsOf: c[i..<j])
+                i = j
+                continue
+            }
+            out.append(c[i])
+            i += 1
+        }
+        var r = String(out)
+        while r.hasSuffix(".") { r.removeLast() }
+        return r
     }
 
     static func lines(for items: [Item]) -> [Line] {

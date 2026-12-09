@@ -126,6 +126,24 @@ recommend = "Manage it in Fake.app"
     let e = poo::ops::resolve_ids(&report, &[media.id.clone()]).unwrap_err();
     assert!(e.downcast_ref::<poo::ops::ReportOnlyError>().is_some());
 
+    // Your own [safety] lists set tiers, and clean checks them again: a report made before
+    // you kept something cannot remove it.
+    let mut mine = cfg.clone();
+    mine.safety.keep = vec!["~/tools/othercache".into()];
+    mine.safety.check_first = vec!["rule:fake.cache".into()];
+    let r2 = scan::scan(&mine, &cat, &opts);
+    let tier_of = |rule: &str| r2.items.iter().find(|i| i.rule == rule).unwrap().tier;
+    assert_eq!(tier_of("fake.nocmd"), Tier::Protected);
+    assert_eq!(tier_of("fake.cache"), Tier::Review);
+    let o = CleanOptions::from_config(&mine, RiskLevel::Force, true, "cli");
+    assert!(clean::admit(&get("fake.nocmd"), &cat, &o, &[]).unwrap_err().contains("safety.keep"));
+    let o = CleanOptions::from_config(&mine, RiskLevel::Danger, true, "schedule:nightly");
+    assert!(clean::admit(&get("fake.cache"), &cat, &o, &[]).unwrap_err().contains("safety.check_first"));
+    let o = CleanOptions { unattended: true, ..CleanOptions::from_config(&mine, RiskLevel::Force, true, "mcp") };
+    assert!(clean::admit(&get("fake.cache"), &cat, &o, &[]).unwrap_err().contains("safety.check_first"));
+    let o = CleanOptions::from_config(&mine, RiskLevel::Force, true, "cli");
+    assert!(clean::admit(&get("fake.cache"), &cat, &o, &[]).is_ok(), "a person picking it with --include-in-use may");
+
     // C12: the probe says no -> skipped, nothing ran.
     let real = CleanOptions { dry_run: false, ..Default::default() };
     let res = clean::clean(&[fake.clone()], &cat, &real);
@@ -184,6 +202,31 @@ recommend = "Manage it in Fake.app"
     }
     let rt_rule = cat.rule("simulator.runtimes").unwrap();
     assert_eq!(rt_rule.tier, Some(Tier::Review));
+
+    // #19: simctl keeps listing a runtime (with its size) while macOS deletes it, and one
+    // whose image is gone: neither is offered. One removed since the scan is already gone,
+    // not a failed clean.
+    let img = home.join("runtime-image");
+    std::fs::create_dir_all(&img).unwrap();
+    let rt = |state: &str, path: &str| {
+        serde_json::json!({"runtimeIdentifier": "r", "version": "27.2", "build": "24B1", "sizeBytes": 8_000_000_000u64,
+            "deletable": true, "platformIdentifier": "com.apple.platform.iphonesimulator", "state": state, "path": path})
+    };
+    let list = serde_json::json!({
+        "ok": rt("Ready", &img.to_string_lossy()),
+        "deleting": rt("Deleting", &img.to_string_lossy()),
+        "vanished": rt("Ready", &img.join("missing").to_string_lossy()),
+    });
+    std::fs::write(home.join("runtimes.json"), list.to_string()).unwrap();
+    script(&bin, "xcrun", "if [ \"$3\" = list ]; then cat \"$HOME/runtimes.json\"; else echo 'No runtime with that identifier' >&2; exit 1; fi");
+    let offered: Vec<String> = poo::providers::simulator_runtimes(rt_rule, None).iter().map(|r| r.path.to_string_lossy().to_string()).collect();
+    assert_eq!(offered, vec!["simruntime://ok"]);
+    assert_eq!(poo::providers::simulator_runtime_exists("vanished"), Some(false));
+    assert_eq!(poo::providers::simulator_runtime_exists("ok"), Some(true));
+    let mut vanished = item("simruntime://vanished", ActionKind::Command, Some(vec!["xcrun".into(), "simctl".into(), "runtime".into(), "delete".into(), "vanished".into()]));
+    vanished.rule = "simulator.runtimes".into();
+    let res = clean::clean(&[vanished], &cat, &real);
+    assert_eq!(res.results[0].reason.as_deref(), Some(clean::GONE), "{:?}", res.results[0]);
 
     // C18: every saved report adds a growth sample.
     scan::save_report(&report).unwrap();

@@ -35,6 +35,9 @@ final class Updater: NSObject {
     /// False in builds without a feed or signing key; the settings say why.
     let enabled: Bool
 
+    /// The one updater, for following `[updates]` in config.toml.
+    @ObservationIgnored static weak var shared: Updater?
+
     @ObservationIgnored private var controller: SPUStandardUpdaterController!
     @ObservationIgnored private var observation: NSKeyValueObservation?
     /// Installs a downloaded update and relaunches. A menu bar app rarely quits, so this
@@ -55,6 +58,7 @@ final class Updater: NSObject {
         enabled = Bundle.main.bundleURL.pathExtension == "app" && !key.isEmpty && !feed.isEmpty
             && ProcessInfo.processInfo.environment["POO_NO_SPARKLE"] == nil
         super.init()
+        Self.shared = self
         controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: self)
         guard enabled else {
             status = "Updates are off in this build (no Sparkle feed or key)."
@@ -65,6 +69,13 @@ final class Updater: NSObject {
             let can = u.canCheckForUpdates
             Task { @MainActor in self?.canCheck = can }
         }
+    }
+
+    /// `updates.check` and `updates.auto` from config.toml.
+    func follow(check: Bool, auto: Bool) {
+        guard enabled else { return }
+        if automaticallyChecks != check { automaticallyChecks = check }
+        if automaticallyDownloads != auto { automaticallyDownloads = auto }
     }
 
     /// Shows Sparkle's update window: checks, then offers to download and install.
@@ -84,6 +95,14 @@ final class Updater: NSObject {
         }
     }
 
+    /// Set before an update relaunches Poo: "window" when its window was open (it opens
+    /// again), "quiet" otherwise. Either way the relaunch does not take focus.
+    static let relaunchKey = "relaunchAfterUpdate"
+
+    /// Installs once Poo is out of the way: not in front, not scanning or cleaning, and no
+    /// window open. A window left open in the background does not hold an update back for
+    /// good: once nobody has touched the Mac for a few minutes, Poo relaunches and opens
+    /// the window again.
     fileprivate func installWhenIdle(_ block: @escaping () -> Void) {
         installNow = block
         idleTimer?.invalidate()
@@ -91,12 +110,22 @@ final class Updater: NSObject {
             Task { @MainActor in
                 guard let self, let run = self.installNow else { t.invalidate(); return }
                 let windowOpen = NSApp.windows.contains { $0.isVisible && $0.styleMask.contains(.titled) }
-                guard !windowOpen, !NSApp.isActive, self.isIdle() else { return }
+                guard !NSApp.isActive, self.isIdle() else { return }
+                if windowOpen {
+                    guard Self.secondsSinceInput() >= 5 * 60 else { return }
+                }
+                UserDefaults.standard.set(windowOpen ? "window" : "quiet", forKey: Self.relaunchKey)
                 t.invalidate()
                 self.installNow = nil
                 run()
             }
         }
+    }
+
+    /// Seconds since the last keyboard, mouse or trackpad input anywhere on the Mac.
+    static func secondsSinceInput() -> Double {
+        guard let any = CGEventType(rawValue: ~0) else { return 0 }
+        return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: any)
     }
 }
 

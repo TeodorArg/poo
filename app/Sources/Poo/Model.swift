@@ -70,7 +70,7 @@ enum ItemStatus: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .notInUse: return "Not in use"
         case .inUse: return "In use"
-        case .needsLook: return "Needs a look"
+        case .needsLook: return "Check first"
         }
     }
 
@@ -162,7 +162,7 @@ enum CleanMode: String, CaseIterable, Identifiable {
         switch self {
         case .safe: return "Only safe items"
         case .inUse: return "Include items in use"
-        case .dangerous: return "Dangerously include protected"
+        case .dangerous: return "Also include kept items, running builds and data"
         }
     }
 
@@ -170,7 +170,7 @@ enum CleanMode: String, CaseIterable, Identifiable {
         switch self {
         case .safe: return "Cleans only what nothing is using. Anything with a warning is skipped."
         case .inUse: return "Also cleans recently used items and checkouts an agent has open; uncommitted work is stashed first."
-        case .dangerous: return "Also running builds, data and protected items; detached commits are saved to a poo/ branch first."
+        case .dangerous: return "Also cleans what you keep, data Poo can't recreate, and folders a running build or app is using. Detached commits are saved to a poo/ branch first."
         }
     }
 
@@ -471,6 +471,7 @@ struct ScheduleSpec: Codable, Hashable {
     var target_free: String?
     var max_bytes: String?
     var enabled: Bool
+    var notify: Bool?
 }
 
 struct ScheduleRun: Codable, Hashable {
@@ -576,6 +577,106 @@ struct BackupConfig: Codable, Equatable {
     var use_trash: Bool? = false
     var auto_prune_days: Int? = 90
     var auto_prune_git: Bool? = false
+}
+
+/// `[safety]` in config.toml: what is safe to delete, and how far poo goes on its own.
+struct SafetyConfig: Codable, Equatable {
+    var auto_max_tier: String? = "idle"
+    var keep: [String]? = []
+    var check_first: [String]? = []
+    var disposable: [String]? = []
+
+    func entries(_ list: SafetyList) -> [String] {
+        switch list {
+        case .keep: return keep ?? []
+        case .checkFirst: return check_first ?? []
+        case .disposable: return disposable ?? []
+        }
+    }
+
+    /// The list an exact entry is in, if any.
+    func list(for entry: String) -> SafetyList? {
+        SafetyList.allCases.first { entries($0).contains(entry) }
+    }
+}
+
+/// The three `[safety]` lists. Entries are folders, globs, bucket:, rule: or tag:.
+enum SafetyList: String, CaseIterable, Identifiable {
+    case keep, checkFirst, disposable
+    var id: String { rawValue }
+
+    var key: String {
+        switch self {
+        case .keep: return "safety.keep"
+        case .checkFirst: return "safety.check_first"
+        case .disposable: return "safety.disposable"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .keep: return "Always keep"
+        case .checkFirst: return "Check first"
+        case .disposable: return "Disposable"
+        }
+    }
+
+    var menuTitle: String {
+        switch self {
+        case .keep: return "Always Keep"
+        case .checkFirst: return "Check First"
+        case .disposable: return "Disposable"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .keep: return "lock.fill"
+        case .checkFirst: return "eye"
+        case .disposable: return "leaf"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .keep: return "Never cleaned, not even when you include items in use."
+        case .checkFirst: return "Cleaned only when you pick it. Schedules, the low-disk guard and agents leave it alone."
+        case .disposable: return "Unused as soon as nothing is using it, without waiting for days. Data and kept items stay safe."
+        }
+    }
+}
+
+/// The `[scan]` windows that decide when something is active, in use, idle or unused.
+struct ScanWindows: Codable, Equatable {
+    var pace: String? = "default"
+    var hot_minutes: Int? = 60
+    var warm_days: Int? = 7
+    var idle_days: Int? = 3
+    var keep_recent_checkouts: Int? = 2
+    var idle_hours: Int? = 6
+    var landed_idle_hours: Int? = 1
+    var worktree_idle_hours: Int? = 4
+}
+
+/// What Poo.app keeps in config.toml besides `[menubar]`: `[app]`, `[updates]`, `menubar.show`.
+struct AppPrefs: Codable, Equatable {
+    struct App: Codable, Equatable {
+        var open_at_login: Bool?
+        var overview_items: String?
+        var overview_area_style: String?
+        var notify_cleans: Bool?
+        var text_size: String?
+    }
+    struct Updates: Codable, Equatable {
+        var check: Bool?
+        var auto: Bool?
+    }
+    struct Menubar: Codable, Equatable {
+        var show: Bool?
+    }
+    var app: App?
+    var updates: Updates?
+    var menubar: Menubar?
 }
 
 struct HookTarget: Codable, Identifiable, Hashable {

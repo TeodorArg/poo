@@ -5,7 +5,7 @@
 use crate::catalog::Catalog;
 use crate::clean::{self, CleanOptions};
 use crate::config::{state_dir, Config, Schedule};
-use crate::model::RiskLevel;
+use crate::model::{RiskLevel, Tier};
 use crate::ops::Ctx;
 use crate::plan::Filter;
 use crate::scan::ScanOptions;
@@ -212,7 +212,7 @@ pub fn presets() -> Vec<(&'static str, &'static str, Schedule)> {
     vec![
         ("nightly", "Every night at 03:30, clean everything nothing is using (plan `stale`).", mk("nightly", "stale", "1d", Some("03:30"), None, None)),
         ("quick", "Every 6 hours, clean junk only: logs, temp, crash reports.", mk("quick", "quick", "6h", None, None, None)),
-        ("guard", "Low-disk guard: every 15 minutes, if free space drops below 5 GB, clean what is not in use until 20 GB are free. Never removes items marked check first.", mk("guard", "emergency", "15m", None, Some("5G"), Some("20G"))),
+        ("guard", "Low-disk guard: every 15 minutes, if free space drops below 5 GB, clean what is not in use until 20 GB are free; only if that cannot get it back above 5 GB, also items in use, least regret first. Never removes items marked check first or kept.", mk("guard", "emergency", "15m", None, Some("5G"), Some("20G"))),
         ("weekly", "Every Sunday-ish, a weekly `stale` run for machines that sleep at night.", mk("weekly", "stale", "7d", Some("12:00"), None, None)),
     ]
 }
@@ -233,6 +233,44 @@ pub fn agent_loaded() -> bool {
     crate::util::run_capture(&["launchctl", "print", &format!("gui/{}/{}", uid(), LABEL)], 5).is_some()
 }
 
+const HOME_VARS: [&str; 5] = ["POO_HOME", "POO_CONFIG_DIR", "POO_STATE_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"];
+
+/// The variables that pick which config and state a poo run uses.
+fn home_vars() -> Vec<(&'static str, String)> {
+    HOME_VARS.iter().filter_map(|v| std::env::var(v).ok().map(|x| (*v, x))).collect()
+}
+
+/// The same variables as written into an installed agent's plist.
+fn plist_home_vars(text: &str) -> Vec<(&'static str, String)> {
+    HOME_VARS
+        .iter()
+        .filter_map(|v| {
+            let key = format!("<key>{}</key><string>", v);
+            let rest = &text[text.find(&key)? + key.len()..];
+            let val = &rest[..rest.find("</string>")?];
+            Some((*v, val.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")))
+        })
+        .collect()
+}
+
+/// There is one scheduler agent per user. A run with another config (a test sandbox under
+/// POO_HOME, say) must not replace or remove the agent the real config installed, nor
+/// install one that would clean the real disk on a throwaway config.
+fn agent_conflict() -> Option<String> {
+    let ours = home_vars();
+    if let Ok(text) = std::fs::read_to_string(plist_path()) {
+        if plist_home_vars(&text) != ours {
+            return Some("the scheduler agent belongs to another poo config; not touched (run `poo schedule install` to take it over)".into());
+        }
+    }
+    let tmp = std::env::temp_dir();
+    let throwaway = ours.iter().any(|(_, v)| {
+        let p = std::path::Path::new(v);
+        p.starts_with(&tmp) || p.starts_with("/tmp") || p.starts_with("/private/tmp") || p.starts_with("/private/var/folders")
+    });
+    throwaway.then(|| "config lives in a temporary folder; launchd agent not touched".into())
+}
+
 /// Installs (or refreshes) the launchd agent that runs `poo schedule tick`.
 pub fn install_agent() -> Result<PathBuf> {
     if crate::clean::read_only() {
@@ -245,10 +283,8 @@ pub fn install_agent() -> Result<PathBuf> {
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", path);
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let mut env = format!("<key>PATH</key><string>{}</string><key>HOME</key><string>{}</string>", esc(&path), esc(&crate::util::home().to_string_lossy()));
-    for var in ["POO_HOME", "POO_CONFIG_DIR", "POO_STATE_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"] {
-        if let Ok(v) = std::env::var(var) {
-            env.push_str(&format!("<key>{}</key><string>{}</string>", var, esc(&v)));
-        }
+    for (var, v) in home_vars() {
+        env.push_str(&format!("<key>{}</key><string>{}</string>", var, esc(&v)));
     }
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -304,6 +340,9 @@ pub fn sync_agent(cfg: &Config) -> Result<Option<String>> {
     }
     if std::env::var_os("POO_NO_LAUNCHD").is_some() {
         return Ok(Some("POO_NO_LAUNCHD set; launchd agent not touched".into()));
+    }
+    if let Some(why) = agent_conflict() {
+        return Ok(Some(why));
     }
     let any = cfg.schedule.iter().any(|s| s.enabled);
     if any {
@@ -412,6 +451,21 @@ impl RunLock {
     }
 }
 
+/// The holder note is cleared while the lock is still held, so the next reader of run.lock
+/// can tell a clean is running without touching the lock itself.
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        let _ = self.0.set_len(0);
+    }
+}
+
+/// Whether a clean holds the run lock now, read without taking it (taking it, even for an
+/// instant, could make a scheduled clean find it busy and skip). A note left by a process
+/// that has exited does not count.
+pub fn clean_running() -> bool {
+    holder().is_some_and(|h| h.pid != 0 && h.pid != std::process::id() && unsafe { libc::kill(h.pid as libc::pid_t, 0) } == 0)
+}
+
 /// The current holder of the run lock, if any. Only meaningful while the lock is held.
 pub fn holder() -> Option<Holder> {
     let text = std::fs::read_to_string(run_lock_path()).ok()?;
@@ -464,8 +518,7 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
         return Ok(RunRecord { at: now(), status: "busy".into(), free_after: disk.free, message: busy_message(), ..Default::default() });
     };
     // Always rescan (from the journal when possible): never act on an old picture of the disk.
-    let report = crate::scan::scan_auto(&ctx.cfg, &ctx.cat, &ScanOptions::default());
-    crate::scan::save_report(&report)?;
+    let report = crate::scan::scan_auto_saved(&ctx.cfg, &ctx.cat, &ScanOptions::default())?;
     let target = match &s.target_free {
         Some(t) => Some(parse_amount(t, disk.total)?.saturating_sub(report.disk.free)),
         None => None,
@@ -477,7 +530,26 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
         exclude_tags: s.exclude_tags.clone(),
         ..Default::default()
     };
-    let mut plan = crate::ops::make_plan(ctx, &report, &s.plan, target, &filter, crate::plan::Admission::default())?;
+    // Schedules and the guard clean no further than `safety.auto_max_tier`, whatever the plan
+    // says: what nothing is using goes first, and items in use stay.
+    let mut cap = ctx.cfg.safety.auto_tier();
+    let adm = |t: Tier| crate::plan::Admission { mode: RiskLevel::Standard, max_tier: Some(t) };
+    let mut plan = crate::ops::make_plan(ctx, &report, &s.plan, target, &filter, adm(cap))?;
+    // Unless that is not enough: a guard still below its trigger after cleaning everything up
+    // to the cap is a disk about to fill, and builds failing for lack of space cost more than
+    // rebuilding caches. Then the plan goes on, least regret first, as far as it allows.
+    let mut escalated = false;
+    if let (Some(below), true) = (&s.when_free_below, cap.rank() < Tier::Warm.rank()) {
+        let threshold = parse_amount(below, disk.total)?;
+        if report.disk.free + plan.bytes < threshold {
+            let wider = crate::ops::make_plan(ctx, &report, &s.plan, target, &filter, adm(Tier::Warm))?;
+            if wider.bytes > plan.bytes {
+                plan = wider;
+                cap = Tier::Warm;
+                escalated = true;
+            }
+        }
+    }
     if let Some(m) = &s.max_bytes {
         let cap = parse_amount(m, disk.total)?;
         let mut sum = 0;
@@ -489,7 +561,8 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
             true
         });
     }
-    let opts = CleanOptions::from_config(&ctx.cfg, RiskLevel::Standard, dry_run, &format!("schedule:{}", s.id));
+    let mut opts = CleanOptions::from_config(&ctx.cfg, RiskLevel::Standard, dry_run, &format!("schedule:{}", s.id));
+    opts.max_tier = Some(cap);
     let res = clean::clean(&plan.items, &ctx.cat, &opts);
     let mut report = report;
     if !dry_run {
@@ -503,7 +576,13 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
         skipped: res.skipped,
         failed: res.failed,
         free_after: res.disk_free_after,
-        message: res.read_only.clone().or_else(|| res.snapshot_note.clone()).unwrap_or_default(),
+        message: res.read_only.clone().or_else(|| res.snapshot_note.clone()).unwrap_or_else(|| {
+            if escalated {
+                format!("still below {} after cleaning what nothing uses, so it also cleaned items in use", s.when_free_below.as_deref().unwrap_or_default())
+            } else {
+                String::new()
+            }
+        }),
     };
     Ok(rec)
 }
@@ -532,7 +611,7 @@ pub fn tick() -> Result<Vec<(String, RunRecord)>> {
             }
             Ok(rec) => {
                 log_line(&format!("{}: {} freed {} ({} cleaned, {} skipped, {} failed)", s.id, rec.status, bytes(rec.freed_bytes), rec.cleaned, rec.skipped, rec.failed));
-                if s.notify && rec.status == "ran" && rec.freed_bytes > 0 {
+                if s.notify && ctx.cfg.app.notify_cleans && rec.status == "ran" && rec.freed_bytes > 0 {
                     notify("poo", &format!("{} freed {}. {} free now.", s.id, bytes(rec.freed_bytes), bytes(rec.free_after)));
                 }
                 if records(prev.as_ref(), &rec) {
@@ -543,7 +622,7 @@ pub fn tick() -> Result<Vec<(String, RunRecord)>> {
             }
             Err(e) => {
                 log_line(&format!("{}: failed: {:#}", s.id, e));
-                crate::telemetry::error("schedule", &format!("schedule run failed: {:#}", e), &[("schedule", s.id.as_str())]);
+                crate::telemetry::schedule_failed(&s.id, &format!("{:#}", e));
                 state.last_run.insert(s.id.clone(), RunRecord { at: now(), status: "error".into(), message: format!("{:#}", e), ..Default::default() });
                 state.first_seen.remove(&s.id);
             }

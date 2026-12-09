@@ -14,38 +14,70 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// An item before classification. Saved in the scan index for incremental rescans.
+// Empty fields are left out of index.json (a third of it on a big disk) and read back as defaults.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Raw {
     pub path: PathBuf,
     pub name: String,
     pub rule: String,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "sized_with_top_children")]
     pub sized: Option<(Sized, Vec<Child>)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_used: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tier: Option<Tier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub orphan: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<ActionKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub meta: BTreeMap<String, Value>,
     /// Not a filesystem path (docker://, simruntime://).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_virtual: bool,
     /// Bytes counted elsewhere but freed together with this item.
+    #[serde(skip_serializing_if = "is_zero")]
     pub nested_bytes: u64,
     #[serde(skip)]
     pub exclude: HashSet<PathBuf>,
     /// Where it came from: walk, ignored, global, provider, slow, worktree.
-    #[serde(default)]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub origin: String,
     /// Sized without its claimed descendants, so nested items are not double counted.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub disjoint: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub risks: Vec<crate::model::Risk>,
     /// Shown and sized, never cleaned by poo (its owner manages it).
-    #[serde(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub report_only: bool,
+}
+
+/// Reports show an item's 16 biggest children (they come sorted), so the index keeps only those.
+pub const SHOWN_CHILDREN: usize = 16;
+
+fn sized_with_top_children<S: serde::Serializer>(v: &Option<(Sized, Vec<Child>)>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some((sized, children)) => s.serialize_some(&(sized, &children[..children.len().min(SHOWN_CHILDREN)])),
+        None => s.serialize_none(),
+    }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 pub fn parse_iso(s: &str) -> Option<i64> {
@@ -449,6 +481,28 @@ pub fn simulator_devices(rule: &Rule, devices: Option<&Value>) -> Vec<Raw> {
     out
 }
 
+/// A runtime simctl still lists can already be gone: one being deleted stays in the list
+/// (with its size) until macOS finishes, and its disk image may no longer exist. Offering
+/// it again would fail with "does not exist".
+fn runtime_present(r: &Value) -> bool {
+    let state = r.get("state").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+    if state.contains("delet") {
+        return false;
+    }
+    match r.get("path").and_then(|v| v.as_str()) {
+        Some(p) if !p.is_empty() => std::path::Path::new(p).exists(),
+        _ => true,
+    }
+}
+
+/// Whether simctl still has runtime `id` on disk, asked now. `None` when simctl does not
+/// answer.
+pub fn simulator_runtime_exists(id: &str) -> Option<bool> {
+    let out = run_capture(&["xcrun", "simctl", "runtime", "list", "-j"], 30)?;
+    let v = serde_json::from_str::<Value>(&out).ok()?;
+    Some(v.get(id).is_some_and(runtime_present))
+}
+
 pub fn simulator_runtimes(rule: &Rule, devices: Option<&Value>) -> Vec<Raw> {
     if which("xcrun").is_none() {
         return vec![];
@@ -467,6 +521,9 @@ pub fn simulator_runtimes(rule: &Rule, devices: Option<&Value>) -> Vec<Raw> {
         .unwrap_or_default();
     let mut list = vec![];
     for (id, r) in v.as_object().into_iter().flatten() {
+        if !runtime_present(r) {
+            continue;
+        }
         let rid = r.get("runtimeIdentifier").and_then(|v| v.as_str()).unwrap_or_default();
         let version = r.get("version").and_then(|v| v.as_str()).unwrap_or_default();
         let bytes = r.get("sizeBytes").and_then(|v| v.as_u64()).unwrap_or(0);

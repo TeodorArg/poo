@@ -3,11 +3,22 @@ import SwiftUI
 
 @main
 struct PooApp: App {
-    @State private var store = Store()
-    @State private var updater = Updater()
+    @State private var store: Store
+    @State private var updater: Updater
     @State private var nav = Navigation()
     @AppStorage("showInMenuBar") private var showInMenuBar = true
+    @AppStorage(TextSize.key) private var textSize = TextSize.standard.rawValue
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    init() {
+        let store = Store()
+        let updater = Updater()
+        // A downloaded update relaunches Poo only while nothing scans or cleans, the
+        // low-disk guard included, whether or not the panel was ever opened.
+        updater.isIdle = { [weak store] in store?.isIdle ?? true }
+        _store = State(initialValue: store)
+        _updater = State(initialValue: updater)
+    }
 
     var body: some Scene {
         MenuBarExtra(isInserted: $showInMenuBar) {
@@ -15,6 +26,7 @@ struct PooApp: App {
                 .environment(store)
                 .environment(updater)
                 .environment(nav)
+                .appTextSize()
         } label: {
             MenuBarLabel(store: store)
         }
@@ -25,12 +37,16 @@ struct PooApp: App {
                 .environment(store)
                 .environment(updater)
                 .environment(nav)
+                .appTextSize()
                 .frame(minWidth: 900, minHeight: 560)
                 .onAppear { NSApp.setActivationPolicy(.regular) }
                 .onDisappear { AppDelegate.updateActivationPolicy(windowOpen: false) }
         }
         .defaultSize(width: 1120, height: 740)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About Poo") { AboutPanel.show() }
+            }
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { updater.checkForUpdates() }
                     .disabled(!updater.enabled || !updater.canCheck)
@@ -45,10 +61,22 @@ struct PooApp: App {
                     .keyboardShortcut("r", modifiers: [.command, .shift])
                     .disabled(store.scanning)
                 Divider()
+                let size = TextSize(rawValue: textSize) ?? .standard
+                Button("Make Text Bigger") { size.step(1).map(TextSize.set) }
+                    .keyboardShortcut("+")
+                    .disabled(size.step(1) == nil)
+                Button("Make Text Smaller") { size.step(-1).map(TextSize.set) }
+                    .keyboardShortcut("-")
+                    .disabled(size.step(-1) == nil)
+                Button("Actual Size") { TextSize.set(.standard) }
+                    .keyboardShortcut("0")
+                    .disabled(size == .standard)
+                Divider()
             }
             CommandGroup(replacing: .help) {
-                Button("Poo on GitHub") { NSWorkspace.shared.open(URL(string: "https://github.com/\(ProblemReport.repo)#readme")!) }
+                Button("Poo on GitHub") { NSWorkspace.shared.open(AboutPanel.github) }
                 Button("Report a Problem…") { ProblemReport.start() }
+                    .disabled(ProblemReport.state.open)
             }
             CommandGroup(after: .textEditing) {
                 Button("Find") { AppDelegate.focusToolbarSearch() }
@@ -105,6 +133,7 @@ struct PooApp: App {
                 .environment(store)
                 .environment(nav)
                 .environment(updater)
+                .appTextSize()
         }
         .windowResizability(.contentSize)
         .windowStyle(.hiddenTitleBar)
@@ -115,6 +144,7 @@ struct PooApp: App {
                 .environment(store)
                 .environment(updater)
                 .environment(nav)
+                .appTextSize()
         }
         .windowResizability(.contentSize)
         .commandsRemoved()
@@ -123,6 +153,7 @@ struct PooApp: App {
         Window("Poo Review", id: "confirm-preview") {
             CleanConfirmView(planID: "stale", free: nil)
                 .environment(store)
+                .appTextSize()
         }
         .windowResizability(.contentSize)
         .commandsRemoved()
@@ -132,6 +163,7 @@ struct PooApp: App {
         Window("Poo Cleaning", id: "cleaning-preview") {
             CleaningPreview()
                 .environment(store)
+                .appTextSize()
         }
         .windowResizability(.contentSize)
         .commandsRemoved()
@@ -140,7 +172,8 @@ struct PooApp: App {
             SettingsView()
                 .environment(store)
                 .environment(updater)
-                .frame(width: 720, height: 520)
+                .scaledFrame(width: 720, height: 520)
+                .appTextSize()
         }
     }
 }
@@ -358,10 +391,15 @@ enum LaunchFlow {
         if args.contains(where: { $0.hasPrefix("--preview-cleaning") }) { openWindow(id: "cleaning-preview") }
         if !Onboarding.isDone {
             openWindow(id: "onboarding")
-        } else if args.contains("--window") || !AppDelegate.showInMenuBar {
+        }
+        // Relaunched by a background update: come back as it was, without taking focus
+        // from whatever you are doing.
+        let afterUpdate = UserDefaults.standard.string(forKey: Updater.relaunchKey)
+        UserDefaults.standard.removeObject(forKey: Updater.relaunchKey)
+        if Onboarding.isDone, args.contains("--window") || !AppDelegate.showInMenuBar || afterUpdate == "window" {
             openWindow(id: "main")
         }
-        NSApp.activate(ignoringOtherApps: true)
+        if afterUpdate == nil { NSApp.activate(ignoringOtherApps: true) }
     }
 }
 

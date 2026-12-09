@@ -22,6 +22,9 @@ pub struct WatchOptions {
 
 /// Changes outside dev folders (app caches churn constantly) update at most this often.
 const OTHER_GAP: Duration = Duration::from_secs(60);
+/// A clean in progress holds updates back (its own deletions would trigger them, and the
+/// clean saves the report itself), but never longer than this.
+const CLEAN_HOLD: Duration = Duration::from_secs(10 * 60);
 /// A build that keeps writing still shows up this often.
 const MAX_WAIT: Duration = Duration::from_secs(30);
 
@@ -52,6 +55,7 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
     let mut last_dev = Instant::now();
     let mut other = false;
     let mut changed = 0usize;
+    let mut held_since: Option<Instant> = None;
     loop {
         // Started by the app: leave with it.
         if parent != 1 && unsafe { libc::getppid() } == 1 {
@@ -84,6 +88,10 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
         let dev_due = first_dev.map_or(false, |f| last_dev.elapsed() >= o.debounce || f.elapsed() >= MAX_WAIT);
         let other_due = other && last_update.elapsed() >= OTHER_GAP;
         if dev_due || other_due || config_changed || last_update.elapsed() >= o.every {
+            if crate::schedule::clean_running() && held_since.get_or_insert_with(Instant::now).elapsed() < CLEAN_HOLD {
+                continue;
+            }
+            held_since = None;
             if config_changed {
                 config_mtime = config_now;
                 if let Err(e) = ctx.reload() {
@@ -105,13 +113,21 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
 /// Updates and saves the report; returns the item paths outside dev folders worth watching.
 fn update(ctx: &Ctx, o: &WatchOptions, _changed: usize) -> HashSet<PathBuf> {
     let t = Instant::now();
-    let (r, incremental) = match scan::scan_incremental(&ctx.cfg, &ctx.cat, &ScanOptions::default()) {
-        Some(r) => (r, true),
-        None => (scan::scan(&ctx.cfg, &ctx.cat, &ScanOptions::default()), false),
+    // One scan at a time: a scan the app or a schedule ran meanwhile serves.
+    let (r, incremental, lock) = match scan::scan_turn(true) {
+        scan::ScanTurn::Done(r) => (r, true, None),
+        scan::ScanTurn::Go(lock) => {
+            let (r, incremental) = match scan::scan_incremental(&ctx.cfg, &ctx.cat, &ScanOptions::default()) {
+                Some(r) => (r, true),
+                None => (scan::scan(&ctx.cfg, &ctx.cat, &ScanOptions::default()), false),
+            };
+            if let Err(e) = scan::save_report(&r) {
+                emit(o.json, json!({"event": "error", "message": e.to_string()}), &format!("could not save the report: {}", e));
+            }
+            (r, incremental, Some(lock))
+        }
     };
-    if let Err(e) = scan::save_report(&r) {
-        emit(o.json, json!({"event": "error", "message": e.to_string()}), &format!("could not save the report: {}", e));
-    }
+    drop(lock);
     let took = t.elapsed().as_millis() as u64;
     emit(
         o.json,
