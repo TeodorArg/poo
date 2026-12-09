@@ -92,9 +92,7 @@ struct CleanConfirmView: View {
                             TierBadge(tier: i.tier)
                             Text(Fmt.bytes(i.total_bytes)).textStyle(.body).monospacedDigit().scaledFrame(width: 72, alignment: .trailing)
                         }
-                        Text(([i.comesBack] + i.reasons).joined(separator: " · "))
-                            .textStyle(.caption).foregroundStyle(.secondary)
-                            .lineLimit(i.path.hasPrefix("docker://") ? nil : 1)
+                        Text(([i.comesBack] + i.reasons).joined(separator: " · ")).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1)
                         ForEach((i.risks ?? []).filter(\.isWarning), id: \.tag) { r in
                             Label(r.message, systemImage: r.isDangerous ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
                                 .textStyle(.caption)

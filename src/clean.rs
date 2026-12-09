@@ -924,14 +924,7 @@ fn perform(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut Vec<Stri
             let timeout = cat.rule(&item.rule).map_or(600, |r| r.timeout_secs);
             let before = measure(item);
             let argv = if item.path.starts_with("docker://") {
-                let target = crate::providers::checked_docker_target(item)?;
-                let command = item.action.command.clone().ok_or("no command")?;
-                let docker = command.strip_prefix(&["env".into(), "DOCKER_BUILDKIT=0".into()]).unwrap_or(&command);
-                let [selector, value] = target.selector();
-                if docker.len() < 4 || docker[0] != "docker" || docker[1] != selector || docker[2] != value {
-                    return Err("Docker command does not match the reviewed target. Run a full scan and review the new preview.".into());
-                }
-                command
+                docker_argv(item)?
             } else {
                 command_argv(item).ok_or("no command")?
             };
@@ -966,6 +959,18 @@ fn perform(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut Vec<Stri
             Ok(None)
         }
     }
+}
+
+/// A Docker item's command, run only when the daemon the CLI points at is still the one the
+/// scan measured and the command is pinned to it. No placeholders: the endpoint goes as is.
+fn docker_argv(item: &Item) -> Result<Vec<String>, String> {
+    let target = crate::providers::checked_docker_target(item)?;
+    let argv = item.action.command.clone().ok_or("no command")?;
+    let pinned = target.command(&[]);
+    if argv.len() <= pinned.len() || !argv.starts_with(&pinned) {
+        return Err("Docker command does not match the reviewed target. Run a full scan and review the new preview.".into());
+    }
+    Ok(argv)
 }
 
 /// The command an item runs, with {path}, {id} and {name} filled in. Never through a shell.
@@ -1014,6 +1019,7 @@ pub fn probe_ok(item: &Item, cat: &Catalog) -> Result<(), String> {
     }
     let Some(probe) = cat.rule(&item.rule).and_then(|r| r.probe.clone()).filter(|p| !p.is_empty()) else { return Ok(()) };
     let mut argv = probe.clone();
+    // A Docker probe asks the daemon the scan measured, and only while the CLI still points at it.
     if item.path.starts_with("docker://") && Path::new(&argv[0]).file_name().and_then(|n| n.to_str()) == Some("docker") {
         let target = crate::providers::checked_docker_target(item)?;
         argv.splice(1..1, target.selector().into_iter().map(String::from));
@@ -1044,6 +1050,7 @@ pub fn admit_static(item: &Item, cat: &Catalog, mode: RiskLevel, max_tier: Optio
     if item.report_only || cat.rule(&item.rule).map_or(false, |r| r.report_only) {
         return Err(report_only_message(item));
     }
+    // A Docker item from a scan that did not record its daemon (an older report) is refused.
     if item.path.starts_with("docker://") && item.action.kind == ActionKind::Command {
         crate::providers::saved_docker_target(item)?;
     }
